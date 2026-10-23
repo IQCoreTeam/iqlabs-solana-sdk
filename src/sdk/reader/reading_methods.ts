@@ -43,6 +43,7 @@ import {runWithConcurrency} from "../utils/concurrency";
 import {createRateLimiter} from "../utils/rate_limiter";
 import {resolveSessionConfig, type SessionSpeedOption} from "../utils/session_speed";
 import {decodeReaderInstruction} from "./reader_utils";
+import {ReadBudget, ReadLimitError} from "./read_limits";
 
 const extractAnchorInstruction = (
     tx: VersionedTransactionResponse,
@@ -164,13 +165,14 @@ async function fetchGtfaPage(
     rpcUrl: string,
     sessionPubkey: string,
     paginationToken?: string,
+    limit = 100,
 ): Promise<{ data: VersionedTransactionResponse[]; paginationToken?: string } | null> {
     const body = JSON.stringify({
         jsonrpc: "2.0",
         id: 1,
         method: "getTransactionsForAddress",
         params: [sessionPubkey, {
-            limit: 100,
+            limit,
             transactionDetails: "full",
             maxSupportedTransactionVersion: 1,
             ...(paginationToken ? {paginationToken} : {}),
@@ -225,6 +227,7 @@ async function readSessionViaGtfa(
     expectedTotalChunks?: number,
     writer?: string,
     rpcUrlOverride?: string,
+    budget = new ReadBudget(),
 ): Promise<{ result: string } | null> {
     const rpcUrl = rpcUrlOverride !== undefined ? rpcUrlOverride : getRpcUrl();
     if (!rpcUrl.includes("helius-rpc.com") && !rpcUrl.includes("helius.dev")) return null;
@@ -242,9 +245,12 @@ async function readSessionViaGtfa(
     let sliceStart = Date.now();
 
     while (true) {
-        const page = await fetchGtfaPage(rpcUrl, sessionPubkey, paginationToken);
+        const pageSize = budget.pageSize(100);
+        const page = await fetchGtfaPage(rpcUrl, sessionPubkey, paginationToken, pageSize);
         if (!page) return null;
         const data = page.data;
+        if (data.length === 0) break;
+        budget.addTransactions(data.length);
         totalSeenTxs += data.length;
 
         for (let i = 0; i < data.length; i++) {
@@ -273,6 +279,7 @@ async function readSessionViaGtfa(
                     const decoded = instructionCoder.decode(decodeBase58(ix.data));
                     if (decoded?.name === "post_chunk") {
                         const d = decoded.data as { index: number; chunk: string };
+                        budget.addChunk(d.chunk);
                         const isNew = !chunkMap.has(d.index);
                         chunkMap.set(d.index, d.chunk);
                         if (
@@ -284,7 +291,9 @@ async function readSessionViaGtfa(
                             validExpectedCount += 1;
                         }
                     }
-                } catch {}
+                } catch (error) {
+                    if (error instanceof ReadLimitError) throw error;
+                }
             }
         }
 
@@ -319,6 +328,7 @@ export async function readSessionResult(
     onProgress?: (percent: number) => void,
     writer?: string,
     connection?: Connection,
+    budget = new ReadBudget(),
 ): Promise<{ result: string }> {
     const conn = connection ?? getReaderConnection(readOption.freshness);
     const sessionKey = new PublicKey(sessionPubkey);
@@ -331,6 +341,8 @@ export async function readSessionResult(
     const expectedTotalChunks =
         info.data[13] === 1 ? info.data.readUInt32LE(9) : undefined;
 
+    if (expectedTotalChunks !== undefined) budget.checkChunkCount(expectedTotalChunks);
+
     // try bulk read first, fall back to sequential
     const bulk = await readSessionViaGtfa(
         sessionPubkey,
@@ -338,21 +350,24 @@ export async function readSessionResult(
         expectedTotalChunks,
         writer,
         connection ? (connection.rpcEndpoint ?? "") : undefined,
+        budget,
     );
     if (bulk) return bulk;
     const signatures = [];
     let before: string | undefined;
     //TODO make this pagination well if we need to pagination, or make this bringing all function to the helper function and reuse for needs
     while (true) {
+        const pageSize = budget.pageSize(1000);
         const page = await conn.getSignaturesForAddress(sessionKey, {
-            limit: 1000,
+            limit: pageSize,
             before,
         });
         if (page.length === 0) {
             break;
         }
+        budget.addTransactions(page.length);
         signatures.push(...page);
-        if (page.length < 1000) {
+        if (page.length < pageSize) {
             break;
         }
         const nextBefore = page[page.length - 1]?.signature;
@@ -374,9 +389,11 @@ export async function readSessionResult(
     }
 
     await runWithConcurrency(signatures, maxConcurrency, async (entry) => {
+        budget.assertActive();
         if (limiter) {
             await limiter.wait();
         }
+        budget.assertActive();
         const tx = await conn.getTransaction(entry.signature, {
             maxSupportedTransactionVersion: 1,
         });
@@ -389,6 +406,7 @@ export async function readSessionResult(
         }
         const chunks = extractPostChunk(tx);
         for (const chunk of chunks) {
+            budget.addChunk(chunk.chunk);
             chunkMap.set(chunk.index, chunk.chunk);
         }
         completed += 1;
@@ -417,12 +435,14 @@ export async function readLinkedListResult(
     onProgress?: (percent: number) => void,
     expectedTotalChunks?: number,
     connection?: Connection,
+    budget = new ReadBudget(),
 ): Promise<{ result: string }> {
     const conn = connection ?? getReaderConnection(readOption.freshness);
     const chunks: string[] = [];
     const visited = new Set<string>();
     let cursor = tailTx;
     const totalChunks = expectedTotalChunks ?? 0;
+    if (expectedTotalChunks !== undefined) budget.checkChunkCount(expectedTotalChunks);
     let processed = 0;
     let lastPercent = -1;
     if (onProgress) {
@@ -434,6 +454,8 @@ export async function readLinkedListResult(
         if (visited.has(cursor)) {
             throw new Error("linked list loop detected");
         }
+        budget.checkChunkCount(chunks.length + 1);
+        budget.addTransactions(1);
         visited.add(cursor);
 
         const tx = await conn.getTransaction(cursor, {
@@ -448,6 +470,7 @@ export async function readLinkedListResult(
             throw new Error("send_code instruction not found");
         }
 
+        budget.addChunk(decoded.code);
         chunks.push(decoded.code);
         processed += 1;
         if (onProgress && totalChunks > 0) {
