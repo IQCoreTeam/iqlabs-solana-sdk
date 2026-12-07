@@ -25,8 +25,16 @@ const IDL = require("../../../idl/code_in.json") as Idl;
 
 function toChunks(data: string | string[], chunkSize: number): string[] {
     if (Array.isArray(data)) return data;
-    if (Buffer.byteLength(data, "utf8") <= chunkSize) return [data];
+    const totalBytes = Buffer.byteLength(data, "utf8");
+    if (totalBytes <= chunkSize) return [data];
     const chunks: string[] = [];
+    // Single-byte text (base64, data URLs) splits on the same boundaries by
+    // plain slicing; the per-character walk below takes most of a second on a
+    // multi-megabyte payload and blocks a browser tab while it runs.
+    if (totalBytes === data.length) {
+        for (let i = 0; i < data.length; i += chunkSize) chunks.push(data.slice(i, i + chunkSize));
+        return chunks;
+    }
     let chunk = "";
     let chunkBytes = 0;
     for (const char of data) {

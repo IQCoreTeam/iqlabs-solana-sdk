@@ -217,16 +217,24 @@ async function uploadSessionBatch(
     const useV1 = await shouldSendV1(connection, signer);
     // reassigned by rotateRpcConnection when a configured failover pool exists
     let activeConnection = connection;
-    const pending: Array<{chunk: string; index: number; raw: Buffer; signature: string}> =
+    const pending: Array<{chunk: string; index: number; raw: Buffer; signature: string; sent: boolean}> =
         payloads.map((payload) => ({
             ...payload,
             raw: Buffer.alloc(0),
             signature: "",
+            sent: false, // the current signature has reached the RPC at least once
         }));
 
     const signOnFreshBlockhash = async (items: typeof pending) => {
         const {blockhash, lastValidBlockHeight} = await activeConnection.getLatestBlockhash();
-        for (const item of items) {
+        for (let n = 0; n < items.length; n++) {
+            // Signing a full window is synchronous work; hand the thread back
+            // now and then so a browser tab stays responsive through it.
+            if (n > 0 && n % 10 === 0) {
+                await new Promise((resolve) => setTimeout(resolve, 0));
+            }
+            const item = items[n]!;
+            item.sent = false;
             const ix = postChunkInstruction(
                 builder,
                 {user, session},
@@ -260,6 +268,7 @@ async function uploadSessionBatch(
             }
             try {
                 await activeConnection.sendRawTransaction(item.raw, {skipPreflight: true});
+                item.sent = true;
             } catch (error) {
                 // rebroadcast next poll; surfaced by the completeness check if it never lands
                 lastSendError = error;
@@ -287,6 +296,31 @@ async function uploadSessionBatch(
         }
     };
 
+    // A window can take a long time to go out (1500 chunks on a rate-limited
+    // RPC is minutes). Report what has landed while it is still sending, so the
+    // caller sees progress throughout instead of one jump at the end. This is
+    // progress only: a failed poll is ignored and the loop below stays the
+    // authority on what landed.
+    const sendReporting = async (items: typeof pending) => {
+        let sending = true;
+        const send = blast(items).finally(() => {
+            sending = false;
+        });
+        while (sending) {
+            await Promise.race([send, new Promise((resolve) => setTimeout(resolve, 3000))]);
+            if (!sending) {
+                break;
+            }
+            try {
+                await markLanded(items.filter((item) => item.sent && !landed.has(item.index)));
+                onLanded(landed.size);
+            } catch {
+                // the next poll, or the loop below, picks it up
+            }
+        }
+        await send;
+    };
+
     // Cap chunks per blockhash to what maxRps can push out before the ~60s
     // window closes, so no chunk is signed onto a blockhash that dies mid-send.
     const windowSize = Math.max(1, Math.floor(config.maxRps * 30));
@@ -297,7 +331,7 @@ async function uploadSessionBatch(
     for (let w = 0; w < maxWindows && landed.size < pending.length; w++) {
         const batch = pending.filter((item) => !landed.has(item.index)).slice(0, windowSize);
         const lastValidBlockHeight = await signOnFreshBlockhash(batch);
-        await blast(batch);
+        await sendReporting(batch);
 
         const landedBefore = landed.size;
         for (;;) {

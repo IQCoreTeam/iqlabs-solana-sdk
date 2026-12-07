@@ -38,8 +38,13 @@ export function buildV1Transaction(
     instructions: TransactionInstruction[],
     recentBlockhash: string,
 ) {
+    // The legacy compiler is only asked for the account layout. It base58-encodes
+    // every instruction's data, which is quadratic in its length: a 3.6 KB chunk
+    // costs about a quarter second to encode here and decode back, long enough
+    // to freeze a browser tab across a window of chunks. So it compiles the
+    // instructions with their data stripped, and the raw bytes are used below.
     const legacy = new Transaction();
-    legacy.add(...instructions);
+    legacy.add(...instructions.map((ix) => new TransactionInstruction({keys: ix.keys, programId: ix.programId})));
     legacy.recentBlockhash = recentBlockhash;
     legacy.feePayer = signer.publicKey;
     const msg = legacy.compileMessage();
@@ -54,8 +59,9 @@ export function buildV1Transaction(
     const bs58 = utils.bytes.bs58;
     const headers: Buffer[] = [];
     const payloads: Buffer[] = [];
-    for (const ix of msg.instructions) {
-        const data = Buffer.from(bs58.decode(ix.data));
+    // compileMessage keeps instruction order, so index n here is instructions[n]
+    for (const [n, ix] of msg.instructions.entries()) {
+        const data = Buffer.from(instructions[n]!.data);
         const header = Buffer.alloc(4);
         header.writeUInt8(ix.programIdIndex, 0);
         header.writeUInt8(ix.accounts.length, 1);
