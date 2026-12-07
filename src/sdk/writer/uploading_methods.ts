@@ -106,9 +106,30 @@ export async function uploadSession(
         }
     };
     reportProgress(0);
+    // The program advances the session counter when a session is CREATED, so an
+    // upload that stopped before its finalize leaves an open session one behind
+    // `seq`. Resume it when every chunk that landed there belongs to this
+    // payload. The reader takes the first chunk per index, so a session holding
+    // anything else can never carry this payload; that one is left alone and a
+    // new session is opened.
+    let landedMap = new Map<number, string>();
+    let resumed = false;
+    if (seq > BigInt(0)) {
+        const open = getSessionPda(user, seq - BigInt(1), programId);
+        const openInfo = await connection.getAccountInfo(open);
+        // SessionAccount after its 8-byte discriminator: bump u8, total_chunks
+        // u32, status u8 (0 while open, 1 once finalized).
+        if (openInfo && openInfo.data.length > 13 && openInfo.data[13] === 0) {
+            const landed = await collectLandedChunks(connection, open, config, chunks);
+            if (landed && landed.size > 0) {
+                seq -= BigInt(1);
+                landedMap = landed;
+                resumed = true;
+            }
+        }
+    }
     const session = getSessionPda(user, seq, programId);
-    const sessionInfo = await connection.getAccountInfo(session);
-    if (!sessionInfo) {
+    if (!resumed) {
         const createIx = createSessionInstruction(
             builder,
             {
@@ -137,18 +158,9 @@ export async function uploadSession(
         completed = 1;
     }
 
-    // Resume: seq only advances on finalize, so a retry of an interrupted
-    // upload re-derives the SAME session, whose landed chunks live in its tx
-    // history. Skip a chunk only when the landed content matches exactly, so a
-    // different payload reusing the seq re-sends and overwrites its index
-    // instead of mixing with the stale session.
-    let landedMap = new Map<number, string>();
-    if (sessionInfo) {
-        landedMap = await collectLandedChunks(connection, session, config);
-    }
     const payloads = chunks
         .map((chunk, index) => ({chunk, index}))
-        .filter((p) => (sessionInfo ? landedMap.get(p.index) !== p.chunk : p.index > 0));
+        .filter((p) => (resumed ? !landedMap.has(p.index) : p.index > 0));
     completed = totalChunks - payloads.length;
     reportProgress(completed);
     const baseCompleted = completed;
@@ -165,7 +177,7 @@ export async function uploadSession(
             config,
             (landedCount) => reportProgress(baseCompleted + landedCount),
         );
-        return session.toBase58();
+        return {session: session.toBase58(), seq};
     }
 
     const limiter = createRateLimiter(config.maxRps);
@@ -187,7 +199,7 @@ export async function uploadSession(
         reportProgress(completed + 1);
     });
 
-    return session.toBase58();
+    return {session: session.toBase58(), seq};
 }
 
 /**
@@ -324,11 +336,12 @@ async function uploadSessionBatch(
     // Cap chunks per blockhash to what maxRps can push out before the ~60s
     // window closes, so no chunk is signed onto a blockhash that dies mid-send.
     const windowSize = Math.max(1, Math.floor(config.maxRps * 30));
-    // Room for each window plus retry passes over stragglers rolled forward.
-    const maxWindows = Math.ceil(pending.length / windowSize) * 3 + 5;
-
+    // Windows repeat for as long as chunks keep landing. The only reason to
+    // give up is three windows in a row that landed nothing; a count of windows
+    // used to cap this too, and it cut off uploads that were slow (a
+    // rate-limited RPC lands a few dozen chunks per window) but still moving.
     let dryStreak = 0;
-    for (let w = 0; w < maxWindows && landed.size < pending.length; w++) {
+    while (landed.size < pending.length) {
         const batch = pending.filter((item) => !landed.has(item.index)).slice(0, windowSize);
         const lastValidBlockHeight = await signOnFreshBlockhash(batch);
         await sendReporting(batch);
@@ -384,8 +397,13 @@ async function collectLandedChunks(
     connection: Connection,
     session: PublicKey,
     config: SessionSpeedConfig,
-): Promise<Map<number, string>> {
+    chunks: string[],
+): Promise<Map<number, string> | null> {
     const map = new Map<number, string>();
+    // set by the first landed chunk that is not part of `chunks`: the session
+    // belongs to another payload, so the rest of the scan is not worth its calls
+    let foreign = false;
+    let pausedUntil = 0; // a rate-limit response holds every lookup until then
     const sigs: Array<{signature: string; err: unknown}> = [];
     let before: string | undefined;
     while (true) {
@@ -397,16 +415,40 @@ async function collectLandedChunks(
     }
     const limiter = createRateLimiter(config.maxRps);
     await runWithConcurrency(sigs.filter((s) => !s.err), config.maxConcurrency, async (s) => {
+        if (foreign) {
+            return;
+        }
         if (limiter) {
             await limiter.wait();
         }
-        const tx = await connection.getTransaction(s.signature, {maxSupportedTransactionVersion: 1});
+        // A rate-limited scan pauses every lookup together and asks again.
+        // Giving up on a lookup would count a landed chunk as missing, and it
+        // would be sent and paid for a second time.
+        let tx = null;
+        for (let attempt = 0; ; attempt++) {
+            const pause = pausedUntil - Date.now();
+            if (pause > 0) {
+                await new Promise((resolve) => setTimeout(resolve, pause));
+            }
+            try {
+                tx = await connection.getTransaction(s.signature, {maxSupportedTransactionVersion: 1});
+                break;
+            } catch (error) {
+                if (attempt >= 12 || !/429|Too Many Requests/i.test(String(error))) {
+                    throw error;
+                }
+                pausedUntil = Date.now() + Math.min(30000, 1000 * 2 ** attempt);
+            }
+        }
         if (!tx || tx.meta?.err) {
             return;
         }
         for (const c of extractPostChunks(tx)) {
+            if (chunks[c.index] !== c.chunk) {
+                foreign = true;
+            }
             map.set(c.index, c.chunk);
         }
     });
-    return map;
+    return foreign ? null : map;
 }

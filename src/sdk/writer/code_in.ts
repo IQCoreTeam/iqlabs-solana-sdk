@@ -140,7 +140,9 @@ export async function prepareCodeIn(
                 {speed}
             );
         } else {
-            onChainPath = await uploadSession(
+            // an interrupted upload is resumed in the session it opened,
+            // which sits one behind the counter read above
+            const uploaded = await uploadSession(
                 connection,
                 signer,
                 builder,
@@ -152,6 +154,8 @@ export async function prepareCodeIn(
                 method,
                 {onProgress, speed},
             );
+            onChainPath = uploaded.session;
+            seq = uploaded.seq;
             sessionAccount = getSessionPda(user, seq, programId);
             sessionFinalize = {
                 seq: new BN(seq.toString()),
