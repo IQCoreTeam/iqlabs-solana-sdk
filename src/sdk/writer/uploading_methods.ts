@@ -275,11 +275,9 @@ async function uploadSessionBatch(
     let lastSendError: unknown;
     const blast = (items: typeof pending) =>
         runWithConcurrency(items, config.maxConcurrencyUpload, async (item) => {
-            if (limiter) {
-                await limiter.wait();
-            }
+            const send = () => activeConnection.sendRawTransaction(item.raw, {skipPreflight: true});
             try {
-                await activeConnection.sendRawTransaction(item.raw, {skipPreflight: true});
+                await (limiter ? limiter.paced(send) : send());
                 item.sent = true;
             } catch (error) {
                 // rebroadcast next poll; surfaced by the completeness check if it never lands
