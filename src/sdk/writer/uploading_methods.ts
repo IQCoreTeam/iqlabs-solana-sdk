@@ -120,7 +120,7 @@ export async function uploadSession(
         // SessionAccount after its 8-byte discriminator: bump u8, total_chunks
         // u32, status u8 (0 while open, 1 once finalized).
         if (openInfo && openInfo.data.length > 13 && openInfo.data[13] === 0) {
-            const landed = await collectLandedChunks(connection, open, config, chunks);
+            const landed = await collectLandedChunks(connection, open, config, chunks, reportProgress);
             if (landed && landed.size > 0) {
                 seq -= BigInt(1);
                 landedMap = landed;
@@ -212,8 +212,8 @@ export async function uploadSession(
  * blockhash expires; unlanded chunks roll into the next window on a new
  * blockhash. Landing is tracked per chunk index via getSignatureStatuses
  * (searchTransactionHistory so a chunk confirmed early in a slow window isn't
- * missed once it ages out of the recent-status cache). Throws when chunks
- * still have not landed, so callers never finalize an incomplete session.
+ * missed once it ages out of the recent-status cache). Returns only once
+ * every chunk has landed, so callers never finalize an incomplete session.
  */
 async function uploadSessionBatch(
     connection: Connection,
@@ -272,16 +272,21 @@ async function uploadSessionBatch(
     };
 
     const limiter = createRateLimiter(config.maxRps);
-    let lastSendError: unknown;
+    // When the current blockhash is too old to put another chunk on. A window
+    // is sized for the configured rate, and an RPC that rate limits sends far
+    // slower than that, so the clock decides how much of a window goes out.
+    let sendUntil = 0;
     const blast = (items: typeof pending) =>
         runWithConcurrency(items, config.maxConcurrencyUpload, async (item) => {
+            if (Date.now() > sendUntil) {
+                return;
+            }
             const send = () => activeConnection.sendRawTransaction(item.raw, {skipPreflight: true});
             try {
                 await (limiter ? limiter.paced(send) : send());
                 item.sent = true;
             } catch (error) {
-                // rebroadcast next poll; surfaced by the completeness check if it never lands
-                lastSendError = error;
+                // rebroadcast on the next poll
                 if (/429|Too Many Requests/i.test(String(error))) {
                     limiter?.throttle();
                 }
@@ -333,18 +338,19 @@ async function uploadSessionBatch(
 
     // Cap chunks per blockhash to what maxRps can push out before the ~60s
     // window closes, so no chunk is signed onto a blockhash that dies mid-send.
+    const SEND_WINDOW_MS = 45_000;
     const windowSize = Math.max(1, Math.floor(config.maxRps * 30));
-    // Windows repeat for as long as chunks keep landing. The only reason to
-    // give up is three windows in a row that landed nothing; a count of windows
-    // used to cap this too, and it cut off uploads that were slow (a
-    // rate-limited RPC lands a few dozen chunks per window) but still moving.
-    let dryStreak = 0;
+    // Windows repeat until every chunk has landed. Nothing here decides the
+    // upload is stuck: a slow RPC looks just like a dead one from a count of
+    // what landed, and that guess stopped uploads that were moving. An RPC
+    // that really fails says so on the blockhash and status calls, and that
+    // error ends the upload.
     while (landed.size < pending.length) {
         const batch = pending.filter((item) => !landed.has(item.index)).slice(0, windowSize);
         const lastValidBlockHeight = await signOnFreshBlockhash(batch);
+        sendUntil = Date.now() + SEND_WINDOW_MS;
         await sendReporting(batch);
 
-        const landedBefore = landed.size;
         for (;;) {
             await new Promise((resolve) => setTimeout(resolve, 800));
             const missing = batch.filter((item) => !landed.has(item.index));
@@ -354,24 +360,16 @@ async function uploadSessionBatch(
             if (stillMissing.length === 0) {
                 break;
             }
+            // nothing in flight and too late to send: the rest needs a new blockhash
+            if (Date.now() > sendUntil && !stillMissing.some((item) => item.sent)) {
+                break;
+            }
             // blockhash expired: roll the rest into the next window on a new one
             if ((await activeConnection.getBlockHeight()) > lastValidBlockHeight) {
                 break;
             }
             await blast(stillMissing);
         }
-
-        dryStreak = landed.size > landedBefore ? 0 : dryStreak + 1;
-        if (dryStreak >= 3) {
-            break;
-        }
-    }
-
-    if (landed.size < pending.length) {
-        const cause = lastSendError instanceof Error ? ` (last send error: ${lastSendError.message})` : "";
-        throw new Error(
-            `session upload incomplete: ${pending.length - landed.size}/${pending.length} chunks did not land${cause}`,
-        );
     }
 }
 const extractPostChunks = (tx: VersionedTransactionResponse) => {
@@ -396,6 +394,7 @@ async function collectLandedChunks(
     session: PublicKey,
     config: SessionSpeedConfig,
     chunks: string[],
+    onFound: (count: number) => void,
 ): Promise<Map<number, string> | null> {
     const map = new Map<number, string>();
     // set by the first landed chunk that is not part of `chunks`: the session
@@ -446,6 +445,11 @@ async function collectLandedChunks(
                 foreign = true;
             }
             map.set(c.index, c.chunk);
+        }
+        // Reading a long session back takes minutes on a slow RPC; each chunk
+        // found is one that will not be sent again, so it counts as progress.
+        if (!foreign) {
+            onFound(map.size);
         }
     });
     return foreign ? null : map;
