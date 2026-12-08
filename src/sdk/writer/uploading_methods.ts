@@ -24,6 +24,10 @@ import type {SignerInput} from "../utils/wallet";
 import {buildV1Transaction} from "./v1_tx";
 import {sendTx, sendTxWithRetries} from "./writer_utils";
 
+// Escalating status poll: checks promptly for Alpenglow (~150ms) and 200ms
+// slot finality while backing off on congested RPCs to keep poll load modest.
+const CHUNK_STATUS_POLL_DELAYS_MS = [250, 400, 600, 800] as const;
+
 const resolveUploadConfig = (options?: { speed?: SessionSpeedOption }) => resolveSessionConfig(options?.speed);
 //------------------------------------------------------------------------------------------------------------
 export async function uploadLinkedList(
@@ -351,8 +355,10 @@ async function uploadSessionBatch(
         sendUntil = Date.now() + SEND_WINDOW_MS;
         await sendReporting(batch);
 
-        for (;;) {
-            await new Promise((resolve) => setTimeout(resolve, 800));
+        for (let poll = 0; ; poll++) {
+            const pollDelayMs =
+                CHUNK_STATUS_POLL_DELAYS_MS[Math.min(poll, CHUNK_STATUS_POLL_DELAYS_MS.length - 1)];
+            await new Promise((resolve) => setTimeout(resolve, pollDelayMs));
             const missing = batch.filter((item) => !landed.has(item.index));
             await markLanded(missing);
             onLanded(landed.size);
