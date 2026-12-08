@@ -1,4 +1,4 @@
-import {BN, utils} from "@coral-xyz/anchor";
+import {BN, BorshAccountsCoder, utils} from "@coral-xyz/anchor";
 import {
     Connection,
     SystemProgram,
@@ -112,23 +112,44 @@ export async function uploadSession(
     // payload. The reader takes the first chunk per index, so a session holding
     // anything else can never carry this payload; that one is left alone and a
     // new session is opened.
+    const accountCoder = new BorshAccountsCoder(require("../../../idl/code_in.json"));
+    const isOpenSession = (info: {owner: PublicKey; data: Buffer} | null) => {
+        if (!info || !info.owner.equals(programId)) {
+            return false;
+        }
+        try {
+            return (accountCoder.decode("SessionAccount", info.data) as {status: number}).status === 0;
+        } catch {
+            return false;
+        }
+    };
+    let session = getSessionPda(user, seq, programId);
+    const sessionInfo = await connection.getAccountInfo(session);
     let landedMap = new Map<number, string>();
     let resumed = false;
-    if (seq > BigInt(0)) {
+    if (!sessionInfo && seq > BigInt(0)) {
         const open = getSessionPda(user, seq - BigInt(1), programId);
         const openInfo = await connection.getAccountInfo(open);
-        // SessionAccount after its 8-byte discriminator: bump u8, total_chunks
-        // u32, status u8 (0 while open, 1 once finalized).
-        if (openInfo && openInfo.data.length > 13 && openInfo.data[13] === 0) {
-            const landed = await collectLandedChunks(connection, open, config, chunks, reportProgress);
+        if (isOpenSession(openInfo)) {
+            const landed = await collectLandedChunks(connection, open, config, chunks, method, reportProgress);
             if (landed && landed.size > 0) {
                 seq -= BigInt(1);
+                session = open;
                 landedMap = landed;
                 resumed = true;
             }
         }
+    } else if (sessionInfo) {
+        if (!isOpenSession(sessionInfo)) {
+            throw new Error("session is not an unfinished upload");
+        }
+        const landed = await collectLandedChunks(connection, session, config, chunks, method, reportProgress);
+        if (!landed) {
+            throw new Error("session content differs; start a new session instead of overwriting chunks");
+        }
+        landedMap = landed;
+        resumed = true;
     }
-    const session = getSessionPda(user, seq, programId);
     if (!resumed) {
         const createIx = createSessionInstruction(
             builder,
@@ -375,12 +396,12 @@ async function uploadSessionBatch(
 const extractPostChunks = (tx: VersionedTransactionResponse) => {
     const message = tx.transaction.message;
     const accountKeys = message.getAccountKeys();
-    const out: Array<{index: number; chunk: string}> = [];
+    const out: Array<{index: number; chunk: string; method: number; decode_break: number}> = [];
     for (const ix of message.compiledInstructions) {
         const decoded = decodeReaderInstruction(ix, accountKeys);
         if (decoded && decoded.name === "post_chunk") {
-            const data = decoded.data as {index: number; chunk: string};
-            out.push({index: data.index, chunk: data.chunk});
+            const data = decoded.data as (typeof out)[number];
+            out.push(data);
         }
     }
     return out;
@@ -394,6 +415,7 @@ async function collectLandedChunks(
     session: PublicKey,
     config: SessionSpeedConfig,
     chunks: string[],
+    method: number,
     onFound: (count: number) => void,
 ): Promise<Map<number, string> | null> {
     const map = new Map<number, string>();
@@ -437,12 +459,19 @@ async function collectLandedChunks(
                 pausedUntil = Date.now() + Math.min(30000, 1000 * 2 ** attempt);
             }
         }
-        if (!tx || tx.meta?.err) {
+        if (!tx) {
+            if (foreign) {
+                return;
+            }
+            throw new Error(`cannot verify resume history: transaction ${s.signature} is unavailable`);
+        }
+        if (tx.meta?.err) {
             return;
         }
         for (const c of extractPostChunks(tx)) {
-            if (chunks[c.index] !== c.chunk) {
+            if (chunks[c.index] !== c.chunk || c.method !== method || c.decode_break !== 0) {
                 foreign = true;
+                break;
             }
             map.set(c.index, c.chunk);
         }
