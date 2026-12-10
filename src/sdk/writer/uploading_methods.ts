@@ -17,6 +17,9 @@ import {buildV1Transaction} from "./v1_tx";
 import {sendTx, sendTxWithRetries} from "./writer_utils";
 
 const resolveUploadConfig = (options?: { speed?: SessionSpeedOption }) => resolveSessionConfig(options?.speed);
+// Measured mainnet post_chunk execution is 5,909 CU; 15,000 provides a 2.54x safety margin
+// while raising Solana's 12M CU per-writable-account block cap from 60 to 800 chunks/block.
+export const POST_CHUNK_COMPUTE_UNIT_LIMIT = 15_000;
 //------------------------------------------------------------------------------------------------------------
 export async function uploadLinkedList(
     connection: Connection,
@@ -215,7 +218,12 @@ async function uploadSessionBatch(
                 },
             );
             if (useV1) {
-                const {raw, signature} = buildV1Transaction(signer, [ix], blockhash);
+                const {raw, signature} = buildV1Transaction(
+                    signer,
+                    [ix],
+                    blockhash,
+                    POST_CHUNK_COMPUTE_UNIT_LIMIT,
+                );
                 item.raw = raw;
                 item.signature = signature;
             } else {
