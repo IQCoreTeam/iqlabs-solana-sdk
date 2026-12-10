@@ -37,6 +37,7 @@ export function buildV1Transaction(
     signer: Signer,
     instructions: TransactionInstruction[],
     recentBlockhash: string,
+    computeUnitLimit = COMPUTE_UNIT_LIMIT,
 ) {
     const legacy = new Transaction();
     legacy.add(...instructions);
@@ -75,7 +76,7 @@ export function buildV1Transaction(
         Buffer.from(bs58.decode(msg.recentBlockhash)), // lifetime specifier
         Buffer.from([msg.instructions.length, msg.accountKeys.length]),
         ...msg.accountKeys.map((key) => key.toBuffer()),
-        u32le(COMPUTE_UNIT_LIMIT),
+        u32le(computeUnitLimit),
         u32le(LOADED_ACCOUNTS_DATA_SIZE_LIMIT),
         ...headers,
         ...payloads,
@@ -94,9 +95,10 @@ export async function sendTxV1(
     signer: Signer,
     instructions: TransactionInstruction[],
     skipConfirmation = false,
+    computeUnitLimit = COMPUTE_UNIT_LIMIT,
 ) {
     const {blockhash, lastValidBlockHeight} = await connection.getLatestBlockhash();
-    const {raw} = buildV1Transaction(signer, instructions, blockhash);
+    const {raw} = buildV1Transaction(signer, instructions, blockhash, computeUnitLimit);
     const signature = await connection.sendRawTransaction(raw);
 
     if (!skipConfirmation) {
