@@ -55,7 +55,12 @@ function toChunks(data: string | string[], chunkSize: number): string[] {
 }
 
 export async function prepareCodeIn(
-    input: {connection: Connection; signer: SignerInput},
+    input: {
+        connection: Connection;
+        signer: SignerInput;
+        tpuRelayUrl?: string;
+        signal?: AbortSignal;
+    },
     data: string | string[],
     filename?: string,
     method = 0,
@@ -152,7 +157,7 @@ export async function prepareCodeIn(
                 seq,
                 chunks,
                 method,
-                {onProgress, speed},
+                {onProgress, speed, tpuRelayUrl: input.tpuRelayUrl, signal: input.signal},
             );
             onChainPath = uploaded.session;
             seq = uploaded.seq;
@@ -190,7 +195,12 @@ export async function prepareCodeIn(
 }
 
 export async function codeIn(
-    input: {connection: Connection; signer: SignerInput},
+    input: {
+        connection: Connection;
+        signer: SignerInput;
+        tpuRelayUrl?: string;
+        signal?: AbortSignal;
+    },
     data: string | string[],
     filename?: string,
     method = 0,

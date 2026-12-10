@@ -22,6 +22,7 @@ import {resolveSessionConfig, type SessionSpeedConfig, type SessionSpeedOption} 
 import {shouldSendV1} from "../utils/tx_profile";
 import type {SignerInput} from "../utils/wallet";
 import {buildV1Transaction} from "./v1_tx";
+import {blastTpuRelayBatch, MAX_TPU_BLAST_BATCH, resolveTpuBlastUrl} from "./tpu_relay";
 import {sendTx, sendTxWithRetries} from "./writer_utils";
 
 const resolveUploadConfig = (options?: { speed?: SessionSpeedOption }) => resolveSessionConfig(options?.speed);
@@ -87,7 +88,12 @@ export async function uploadSession(
     seq: bigint,
     chunks: string[],
     method: number,
-    options?: {speed?: SessionSpeedOption; onProgress?: (percent: number) => void},
+    options?: {
+        speed?: SessionSpeedOption;
+        onProgress?: (percent: number) => void;
+        tpuRelayUrl?: string;
+        signal?: AbortSignal;
+    },
 ) {
     const config = resolveUploadConfig(options);
     const totalChunks = chunks.length;
@@ -176,6 +182,7 @@ export async function uploadSession(
             method,
             config,
             (landedCount) => reportProgress(baseCompleted + landedCount),
+            {tpuRelayUrl: options?.tpuRelayUrl, signal: options?.signal},
         );
         return {session: session.toBase58(), seq};
     }
@@ -225,7 +232,45 @@ async function uploadSessionBatch(
     method: number,
     config: SessionSpeedConfig,
     onLanded: (landedCount: number) => void,
+    options?: {tpuRelayUrl?: string; signal?: AbortSignal},
 ) {
+    const signal = options?.signal;
+    const tpuBlastUrl = options?.tpuRelayUrl?.trim()
+        ? resolveTpuBlastUrl(options.tpuRelayUrl)
+        : undefined;
+    const checkAborted = () => {
+        if (!signal?.aborted) return;
+        if (signal.reason instanceof Error) throw signal.reason;
+        const err = new Error("The operation was aborted");
+        err.name = "AbortError";
+        throw err;
+    };
+    const sleepWithAbort = (ms: number) =>
+        new Promise<void>((resolve, reject) => {
+            if (signal?.aborted) {
+                try {
+                    checkAborted();
+                } catch (err) {
+                    reject(err);
+                }
+                return;
+            }
+            const onAbort = () => {
+                clearTimeout(timer);
+                try {
+                    checkAborted();
+                } catch (err) {
+                    reject(err);
+                }
+            };
+            const timer = setTimeout(() => {
+                signal?.removeEventListener("abort", onAbort);
+                resolve();
+            }, ms);
+            signal?.addEventListener("abort", onAbort, {once: true});
+        });
+
+    checkAborted();
     const useV1 = await shouldSendV1(connection, signer);
     // reassigned by rotateRpcConnection when a configured failover pool exists
     let activeConnection = connection;
@@ -283,9 +328,9 @@ async function uploadSessionBatch(
     // is sized for the configured rate, and an RPC that rate limits sends far
     // slower than that, so the clock decides how much of a window goes out.
     let sendUntil = 0;
-    const blast = (items: typeof pending) =>
+    const blastViaRpc = (items: typeof pending) =>
         runWithConcurrency(items, config.maxConcurrencyUpload, async (item) => {
-            if (Date.now() > sendUntil) {
+            if (signal?.aborted || Date.now() > sendUntil) {
                 return;
             }
             const send = () => activeConnection.sendRawTransaction(item.raw, {skipPreflight: true});
@@ -300,6 +345,31 @@ async function uploadSessionBatch(
                 activeConnection = rotateRpcConnection(activeConnection.rpcEndpoint) ?? activeConnection;
             }
         });
+
+    const blast = async (items: typeof pending) => {
+        if (items.length === 0) {
+            return;
+        }
+        checkAborted();
+        if (!tpuBlastUrl) {
+            await blastViaRpc(items);
+            return;
+        }
+        const {fallbackIndices} = await blastTpuRelayBatch(
+            tpuBlastUrl,
+            items.map((item) => item.raw),
+            {signal},
+        );
+        const fallbackSet = new Set(fallbackIndices);
+        items.forEach((item, idx) => {
+            if (!fallbackSet.has(idx)) {
+                item.sent = true;
+            }
+        });
+        if (fallbackIndices.length > 0) {
+            await blastViaRpc(fallbackIndices.map((idx) => items[idx]));
+        }
+    };
 
     const landed = new Set<number>();
     const markLanded = async (items: typeof pending) => {
@@ -346,20 +416,25 @@ async function uploadSessionBatch(
     // Cap chunks per blockhash to what maxRps can push out before the ~60s
     // window closes, so no chunk is signed onto a blockhash that dies mid-send.
     const SEND_WINDOW_MS = 45_000;
-    const windowSize = Math.max(1, Math.floor(config.maxRps * 30));
+    // Opt-in TPU relay blasts up to 512 txs per POST without RPC send rate limits.
+    const rpcWindowSize = Math.max(1, Math.floor(config.maxRps * 30));
+    const windowSize = tpuBlastUrl
+        ? Math.max(rpcWindowSize, MAX_TPU_BLAST_BATCH)
+        : rpcWindowSize;
     // Windows repeat until every chunk has landed. Nothing here decides the
     // upload is stuck: a slow RPC looks just like a dead one from a count of
     // what landed, and that guess stopped uploads that were moving. An RPC
     // that really fails says so on the blockhash and status calls, and that
     // error ends the upload.
     while (landed.size < pending.length) {
+        checkAborted();
         const batch = pending.filter((item) => !landed.has(item.index)).slice(0, windowSize);
         const lastValidBlockHeight = await signOnFreshBlockhash(batch);
         sendUntil = Date.now() + SEND_WINDOW_MS;
         await sendReporting(batch);
 
         for (;;) {
-            await new Promise((resolve) => setTimeout(resolve, 800));
+            await sleepWithAbort(800);
             const missing = batch.filter((item) => !landed.has(item.index));
             await markLanded(missing);
             onLanded(landed.size);
