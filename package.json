@@ -52,6 +52,7 @@
     "@coral-xyz/anchor": "^0.32.1",
     "@noble/curves": "^2.0.1",
     "@noble/hashes": "^1.8.0",
+    "@noble/post-quantum": "^0.7.1",
     "@solana/web3.js": "^1.99.0"
   },
   "devDependencies": {
