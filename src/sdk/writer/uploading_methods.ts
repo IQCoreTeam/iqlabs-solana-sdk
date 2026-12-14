@@ -258,7 +258,14 @@ async function uploadSessionBatch(
                 },
             );
             if (useV1) {
-                const {raw, signature} = buildV1Transaction(signer, [ix], blockhash);
+                // A block gives one writable account 12M compute units, counted by
+                // what each transaction asks for, not what it uses. A chunk of
+                // single-byte text uses about 6k; one with multi-byte characters
+                // (Hangul, Cyrillic, emoji) up to 54k, for the program's UTF-8
+                // check. Asking for what the chunk needs fits several times
+                // more chunks of one session into a block than the default 200k.
+                const units = Buffer.byteLength(item.chunk, "utf8") === item.chunk.length ? 15_000 : 80_000;
+                const {raw, signature} = buildV1Transaction(signer, [ix], blockhash, units);
                 item.raw = raw;
                 item.signature = signature;
             } else {

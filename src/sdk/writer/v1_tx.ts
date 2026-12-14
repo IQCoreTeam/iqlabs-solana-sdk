@@ -37,6 +37,7 @@ export function buildV1Transaction(
     signer: Signer,
     instructions: TransactionInstruction[],
     recentBlockhash: string,
+    computeUnits = COMPUTE_UNIT_LIMIT,
 ) {
     // The legacy compiler is only asked for the account layout. It base58-encodes
     // every instruction's data, which is quadratic in its length: a 3.6 KB chunk
@@ -81,7 +82,7 @@ export function buildV1Transaction(
         Buffer.from(bs58.decode(msg.recentBlockhash)), // lifetime specifier
         Buffer.from([msg.instructions.length, msg.accountKeys.length]),
         ...msg.accountKeys.map((key) => key.toBuffer()),
-        u32le(COMPUTE_UNIT_LIMIT),
+        u32le(computeUnits),
         u32le(LOADED_ACCOUNTS_DATA_SIZE_LIMIT),
         ...headers,
         ...payloads,
