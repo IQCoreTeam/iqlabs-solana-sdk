@@ -36,9 +36,10 @@ import {
     fetchTableMeta,
 } from "../utils/global_fetch";
 import {deriveDmSeed, toSeedBytes} from "../utils/seed";
+import type {SessionSpeedOption} from "../utils/session_speed";
 import {DEFAULT_WRITE_FEE_RECEIVER} from "../constants";
 import {prepareCodeIn} from "./code_in";
-import {sendTx} from "./writer_utils";
+import {sendTx, sendTxWithRetries} from "./writer_utils";
 
 const IDL = require("../../../idl/code_in.json") as Idl;
 const ACCOUNT_CODER = new BorshAccountsCoder(IDL);
@@ -253,6 +254,10 @@ export async function writeRow(
     rowJson: string,
     skipConfirmation = false,
     remainingAccounts?: PublicKey[],
+    // Upload speed profile and chunk progress, forwarded to the code-in session.
+    // Callers on a rate-limited RPC keep the default light profile; callers with
+    // their own RPC pass a faster one.
+    options: {speed?: SessionSpeedOption; onProgress?: (percent: number) => void} = {},
 ) {
     const programId = PROGRAM_ID;
     const dbRootSeed = toSeedBytes(dbRootId);
@@ -294,7 +299,7 @@ export async function writeRow(
         sessionFinalize,
         feeReceiver,
         iqAta,
-    } = await prepareCodeIn({connection, signer}, rowJson);
+    } = await prepareCodeIn({connection, signer}, rowJson, undefined, undefined, undefined, options.onProgress, options.speed);
     const ix = dbCodeInInstruction(
         builder,
         {
@@ -319,7 +324,11 @@ export async function writeRow(
         },
         remainingAccounts,
     );
-    return sendTx(connection, signer, ix, skipConfirmation);
+    // The finalize preflight can run on a node that has not yet seen the chunks
+    // just uploaded to a shared/load-balanced RPC, failing simulation. A few
+    // spaced retries let the chunks propagate; on a single-endpoint RPC no
+    // rotation happens, so it just re-simulates the same node moments later.
+    return sendTxWithRetries(connection, signer, ix, skipConfirmation, 3, 1200);
 }
 
 export async function writeConnectionRow(

@@ -37,9 +37,15 @@ export function buildV1Transaction(
     signer: Signer,
     instructions: TransactionInstruction[],
     recentBlockhash: string,
+    computeUnits = COMPUTE_UNIT_LIMIT,
 ) {
+    // The legacy compiler is only asked for the account layout. It base58-encodes
+    // every instruction's data, which is quadratic in its length: a 3.6 KB chunk
+    // costs about a quarter second to encode here and decode back, long enough
+    // to freeze a browser tab across a window of chunks. So it compiles the
+    // instructions with their data stripped, and the raw bytes are used below.
     const legacy = new Transaction();
-    legacy.add(...instructions);
+    legacy.add(...instructions.map((ix) => new TransactionInstruction({keys: ix.keys, programId: ix.programId})));
     legacy.recentBlockhash = recentBlockhash;
     legacy.feePayer = signer.publicKey;
     const msg = legacy.compileMessage();
@@ -54,8 +60,9 @@ export function buildV1Transaction(
     const bs58 = utils.bytes.bs58;
     const headers: Buffer[] = [];
     const payloads: Buffer[] = [];
-    for (const ix of msg.instructions) {
-        const data = Buffer.from(bs58.decode(ix.data));
+    // compileMessage keeps instruction order, so index n here is instructions[n]
+    for (const [n, ix] of msg.instructions.entries()) {
+        const data = Buffer.from(instructions[n]!.data);
         const header = Buffer.alloc(4);
         header.writeUInt8(ix.programIdIndex, 0);
         header.writeUInt8(ix.accounts.length, 1);
@@ -75,7 +82,7 @@ export function buildV1Transaction(
         Buffer.from(bs58.decode(msg.recentBlockhash)), // lifetime specifier
         Buffer.from([msg.instructions.length, msg.accountKeys.length]),
         ...msg.accountKeys.map((key) => key.toBuffer()),
-        u32le(COMPUTE_UNIT_LIMIT),
+        u32le(computeUnits),
         u32le(LOADED_ACCOUNTS_DATA_SIZE_LIMIT),
         ...headers,
         ...payloads,
@@ -100,10 +107,42 @@ export async function sendTxV1(
     const signature = await connection.sendRawTransaction(raw);
 
     if (!skipConfirmation) {
-        await connection.confirmTransaction(
-            {signature, blockhash, lastValidBlockHeight},
-            "finalized",
-        );
+        await confirmLanded(connection, signature, blockhash, lastValidBlockHeight);
     }
     return signature;
+}
+
+/**
+ * Confirm without trusting blockheight expiry blindly. While waiting for
+ * "finalized" the chain height can pass lastValidBlockHeight even though the
+ * tx already landed, so the checker throws a false
+ * TransactionExpiredBlockheightExceededError. On expiry, poll the signature
+ * status a few times (gently, to stay under rate limits) and accept
+ * confirmed/finalized before rethrowing. After a genuine expiry the tx can
+ * never land, so callers may safely re-send.
+ */
+export async function confirmLanded(
+    connection: Connection,
+    signature: string,
+    blockhash: string,
+    lastValidBlockHeight: number,
+) {
+    try {
+        // "confirmed", not "finalized": a mainnet timing trace showed the
+        // finalized wait eating 47.7s of a 51s write on a public RPC, while
+        // the tx is on chain (and gateway-readable) at confirmed in ~2s.
+        await connection.confirmTransaction({signature, blockhash, lastValidBlockHeight}, "confirmed");
+    } catch (e: any) {
+        if (!e || e.name !== "TransactionExpiredBlockheightExceededError") throw e;
+        // Escalating poll: on some RPCs (publicnode) confirmTransaction gives up
+        // instantly, so this fallback runs on EVERY tx and its interval is the
+        // effective confirm latency. Short first steps track the real ~1s
+        // confirmation instead of a flat 2.5s; the total budget stays ~14s.
+        for (const delay of [300, 500, 800, 1200, 1600, 2000, 2500, 2500, 2500]) {
+            const st = (await connection.getSignatureStatuses([signature])).value[0];
+            if (st && (st.confirmationStatus === "confirmed" || st.confirmationStatus === "finalized")) return;
+            await new Promise((r) => setTimeout(r, delay));
+        }
+        throw e;
+    }
 }

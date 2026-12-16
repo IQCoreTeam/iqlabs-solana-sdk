@@ -117,6 +117,33 @@ function joinSessionChunks(chunks: Map<number, string>, expectedTotalChunks?: nu
     return ordered.map(([, chunk]) => chunk).join("");
 }
 
+// bs58 decodes in time quadratic in the input: a 3.6 KB chunk costs about 14 ms,
+// so a file of tens of thousands of chunks holds its thread for minutes. This
+// folds eight digits at a time into one big integer and is linear in practice
+// (about 0.3 ms per chunk), with the same bytes out.
+const B58_DIGIT = new Int8Array(128).fill(-1);
+[..."123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"].forEach((c, i) => { B58_DIGIT[c.charCodeAt(0)] = i; });
+function decodeBase58(text: string): Buffer {
+    let zeros = 0;
+    while (zeros < text.length && text[zeros] === "1") zeros += 1;
+    let value = 0n;
+    for (let at = zeros; at < text.length; at += 8) { // 58^8 stays an exact double
+        const end = Math.min(at + 8, text.length);
+        let part = 0;
+        for (let i = at; i < end; i += 1) {
+            const digit = B58_DIGIT[text.charCodeAt(i)] ?? -1;
+            if (digit < 0) throw new Error("invalid base58 character");
+            part = part * 58 + digit;
+        }
+        value = value * BigInt(58 ** (end - at)) + BigInt(part);
+    }
+    const hex = value.toString(16);
+    return Buffer.concat([
+        Buffer.alloc(zeros),
+        value === 0n ? Buffer.alloc(0) : Buffer.from(hex.length % 2 ? "0" + hex : hex, "hex"),
+    ]);
+}
+
 // bulk session read via helius getTransactionsForAddress — returns null if unavailable
 async function readSessionViaGtfa(
     sessionPubkey: string,
@@ -168,14 +195,18 @@ async function readSessionViaGtfa(
 
     // decode post_chunk from raw json response
     const {instructionCoder} = (await import("./reader_context")).readerContext;
-    // @ts-ignore — bs58 v6 exports default only
-    const bs58mod = await import("bs58");
-    // @ts-ignore
-    const decode58: (s: string) => Uint8Array = bs58mod.decode ?? bs58mod.default?.decode ?? bs58mod.default;
     const programId = (await import("../../contract")).DEFAULT_ANCHOR_PROGRAM_ID;
 
     const chunkMap = new Map<number, string>();
+    // Decoding is the only long stretch of pure computation in a read. It runs
+    // in slices and rests between them, taking about 70% of one thread, so a
+    // server or a page reading a large file keeps answering everything else.
+    let sliceStart = Date.now();
     for (let i = 0; i < allTxs.length; i++) {
+        if (Date.now() - sliceStart > 10) {
+            await new Promise((resolve) => setTimeout(resolve, 4));
+            sliceStart = Date.now();
+        }
         const tx = allTxs[i] as any;
         if (tx.meta?.err) continue;
         const msg = tx.transaction?.message;
@@ -188,10 +219,7 @@ async function readSessionViaGtfa(
         for (const ix of msg.instructions ?? []) {
             if (keys[ix.programIdIndex] !== programId) continue;
             try {
-                const decoded = instructionCoder.decode(
-                    Buffer.from(typeof decode58 === "function" ? decode58(ix.data) : ix.data),
-                    "base58",
-                );
+                const decoded = instructionCoder.decode(decodeBase58(ix.data));
                 if (decoded?.name === "post_chunk") {
                     const d = decoded.data as { index: number; chunk: string };
                     chunkMap.set(d.index, d.chunk);

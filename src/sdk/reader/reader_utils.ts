@@ -7,6 +7,7 @@ import {
 import {
     getSessionPda,
     getUserPda,
+    LEGACY_CODE_IN_PROGRAM_IDS,
 } from "../../contract";
 import {getConnection} from "../utils/connection_helper";
 import {createRateLimiter} from "../utils/rate_limiter";
@@ -23,6 +24,42 @@ export const CODE_IN_INSTRUCTION_NAMES = [
 ] as const;
 
 const {instructionCoder} = readerContext;
+
+// db_code_in and db_code_in_for_free of the legacy programs: the inscription's
+// head, args (handle, tail_tx, type_field, offset). db_code_in kept its
+// discriminator when its args changed, so these are matched before the coder.
+const LEGACY_HEAD_DISCRIMINATORS = [
+    Buffer.from([38, 100, 165, 242, 99, 137, 206, 108]),
+    Buffer.from([222, 10, 161, 143, 232, 225, 215, 19]),
+];
+
+// A legacy instruction in today's shape. The head becomes a
+// user_inventory_code_in whose on_chain_path is the chunk chain's tail and
+// whose metadata keeps the old fields; send_code never changed, so the chunks
+// decode as they are.
+const decodeLegacyInstruction = (
+    data: Buffer,
+): ReturnType<typeof instructionCoder.decode> => {
+    if (!LEGACY_HEAD_DISCRIMINATORS.some((head) => head.equals(data.subarray(0, 8)))) {
+        return instructionCoder.decode(data);
+    }
+    let offset = 8;
+    const readString = () => {
+        const length = data.readUInt32LE(offset);
+        offset += 4 + length;
+        return data.subarray(offset - length, offset).toString("utf8");
+    };
+    const handle = readString();
+    const tailTx = readString();
+    return {
+        name: "user_inventory_code_in",
+        data: {
+            on_chain_path: tailTx,
+            metadata: JSON.stringify({handle, type_field: readString(), offset: readString()}),
+        },
+    };
+};
+
 export const decodeReaderInstruction = (
     ix: MessageCompiledInstruction,
     accountKeys: MessageAccountKeys,
@@ -31,11 +68,13 @@ export const decodeReaderInstruction = (
     if (!programId) {
         return null;
     }
-    const isAnchor = programId.equals(readerContext.anchorProgramId);
-    if (!isAnchor) {
-        return null;
+    if (programId.equals(readerContext.anchorProgramId)) {
+        return instructionCoder.decode(Buffer.from(ix.data));
     }
-    return instructionCoder.decode(Buffer.from(ix.data));
+    if (LEGACY_CODE_IN_PROGRAM_IDS.includes(programId.toBase58())) {
+        return decodeLegacyInstruction(Buffer.from(ix.data));
+    }
+    return null;
 };
 
 // ----- user_inventory_code_in decoding -----
