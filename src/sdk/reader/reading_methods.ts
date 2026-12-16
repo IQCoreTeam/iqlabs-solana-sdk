@@ -36,7 +36,7 @@
 //    Notes:
 //      - RPC choice: <=24h -> zeroblock, else -> helius
 
-import {PublicKey, type VersionedTransactionResponse} from "@solana/web3.js";
+import {type Connection, PublicKey, type VersionedTransactionResponse} from "@solana/web3.js";
 
 import {getReaderConnection, getRpcUrl} from "../utils/connection_helper";
 import {runWithConcurrency} from "../utils/concurrency";
@@ -150,8 +150,9 @@ async function readSessionViaGtfa(
     onProgress?: (percent: number) => void,
     expectedTotalChunks?: number,
     writer?: string,
+    rpcUrlOverride?: string,
 ): Promise<{ result: string } | null> {
-    const rpcUrl = getRpcUrl();
+    const rpcUrl = rpcUrlOverride !== undefined ? rpcUrlOverride : getRpcUrl();
     if (!rpcUrl.includes("helius-rpc.com") && !rpcUrl.includes("helius.dev")) return null;
     if (onProgress) onProgress(0);
 
@@ -241,10 +242,11 @@ export async function readSessionResult(
     speed?: SessionSpeedOption,
     onProgress?: (percent: number) => void,
     writer?: string,
+    connection?: Connection,
 ): Promise<{ result: string }> {
-    const connection = getReaderConnection(readOption.freshness);
+    const conn = connection ?? getReaderConnection(readOption.freshness);
     const sessionKey = new PublicKey(sessionPubkey);
-    const info = await connection.getAccountInfo(sessionKey);
+    const info = await conn.getAccountInfo(sessionKey);
     if (!info) {
         throw new Error("session account not found");
     }
@@ -254,13 +256,19 @@ export async function readSessionResult(
         info.data[13] === 1 ? info.data.readUInt32LE(9) : undefined;
 
     // try bulk read first, fall back to sequential
-    const bulk = await readSessionViaGtfa(sessionPubkey, onProgress, expectedTotalChunks, writer);
+    const bulk = await readSessionViaGtfa(
+        sessionPubkey,
+        onProgress,
+        expectedTotalChunks,
+        writer,
+        connection ? (connection.rpcEndpoint ?? "") : undefined,
+    );
     if (bulk) return bulk;
     const signatures = [];
     let before: string | undefined;
     //TODO make this pagination well if we need to pagination, or make this bringing all function to the helper function and reuse for needs
     while (true) {
-        const page = await connection.getSignaturesForAddress(sessionKey, {
+        const page = await conn.getSignaturesForAddress(sessionKey, {
             limit: 1000,
             before,
         });
@@ -293,7 +301,7 @@ export async function readSessionResult(
         if (limiter) {
             await limiter.wait();
         }
-        const tx = await connection.getTransaction(entry.signature, {
+        const tx = await conn.getTransaction(entry.signature, {
             maxSupportedTransactionVersion: 1,
         });
 
@@ -332,8 +340,9 @@ export async function readLinkedListResult(
     readOption: { freshness?: "fresh" | "recent" | "archive" },
     onProgress?: (percent: number) => void,
     expectedTotalChunks?: number,
+    connection?: Connection,
 ): Promise<{ result: string }> {
-    const connection = getReaderConnection(readOption.freshness);
+    const conn = connection ?? getReaderConnection(readOption.freshness);
     const chunks: string[] = [];
     const visited = new Set<string>();
     let cursor = tailTx;
@@ -351,7 +360,7 @@ export async function readLinkedListResult(
         }
         visited.add(cursor);
 
-        const tx = await connection.getTransaction(cursor, {
+        const tx = await conn.getTransaction(cursor, {
             maxSupportedTransactionVersion: 1,
         });
         if (!tx) {

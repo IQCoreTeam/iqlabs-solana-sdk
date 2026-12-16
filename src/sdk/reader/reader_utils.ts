@@ -1,4 +1,5 @@
 import {
+    type Connection,
     PublicKey,
     type MessageAccountKeys,
     type MessageCompiledInstruction,
@@ -132,6 +133,7 @@ export const extractCodeInPayload = (
 export async function fetchAccountTransactions( // this use for bringing the db pda list, session chunk list, friend list , we dont check data here bacause it increases rpc call
     account: string | PublicKey,
     options: { before?: string; limit?: number } = {},
+    connection?: Connection,
 ) {
     const {before, limit} = options;
     if (typeof limit === "number" && limit <= 0) {
@@ -139,17 +141,18 @@ export async function fetchAccountTransactions( // this use for bringing the db 
     }
 
     const pubkey = typeof account === "string" ? new PublicKey(account) : account;
-    return getConnection().getSignaturesForAddress(pubkey, {before, limit});
+    return (connection ?? getConnection()).getSignaturesForAddress(pubkey, {before, limit});
 }
 
 export async function getSessionPdaList(
     userPubkey: string,
+    connection?: Connection,
 ): Promise<string[]> {
-    const connection = getConnection();
+    const conn = connection ?? getConnection();
     const user = new PublicKey(userPubkey);
     const programId = readerContext.anchorProgramId;
     const userState = getUserPda(user, programId);
-    const info = await connection.getAccountInfo(userState);
+    const info = await conn.getAccountInfo(userState);
     if (!info) {
         throw new Error("user_state not found");
     }
@@ -174,6 +177,7 @@ export async function fetchUserConnections(
         before?: string;
         speed?: SessionSpeedOption;
     },
+    connection?: Connection,
 ): Promise<
     Array<{
         dbRootId: string;
@@ -202,7 +206,7 @@ export async function fetchUserConnections(
 
     // 2. Fetch transaction history
     const {before, limit} = options ?? {};
-    const signatures = await fetchAccountTransactions(userState, {before, limit});
+    const signatures = await fetchAccountTransactions(userState, {before, limit}, connection);
 
     // 3. Create rate limiter based on speed profile
     const profile = resolveSessionConfig(options?.speed);
@@ -219,10 +223,10 @@ export async function fetchUserConnections(
         if (rateLimiter) {
             await rateLimiter.wait();
         }
-        const connection = getConnection();
+        const conn = connection ?? getConnection();
         let tx: VersionedTransactionResponse | null;
         try {
-            tx = await connection.getTransaction(sig.signature, {
+            tx = await conn.getTransaction(sig.signature, {
                 maxSupportedTransactionVersion: 1,
             });
         } catch {
@@ -259,7 +263,7 @@ export async function fetchUserConnections(
     }
 
     // 5. Fetch Connection PDA data with rate limiting
-    const connection = getConnection();
+    const conn = connection ?? getConnection();
     const connections = await Promise.all(
         connectionPdaData.map(async ({connectionPda, timestamp}) => {
             if (rateLimiter) {
@@ -267,7 +271,7 @@ export async function fetchUserConnections(
             }
 
             try {
-                const info = await connection.getAccountInfo(connectionPda);
+                const info = await conn.getAccountInfo(connectionPda);
                 if (!info) {
                     return null;
                 }
