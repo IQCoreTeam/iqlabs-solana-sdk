@@ -144,7 +144,81 @@ function decodeBase58(text: string): Buffer {
     ]);
 }
 
-// bulk session read via helius getTransactionsForAddress — returns null if unavailable
+const GTFA_MAX_PAGE_ATTEMPTS = 4;
+const GTFA_BASE_RETRY_MS = 250;
+
+function gtfaRetryDelayMs(res: Response | null, attempt: number): number {
+    const header = res?.headers?.get?.("retry-after");
+    if (header) {
+        const secs = Number(header);
+        if (Number.isFinite(secs) && secs >= 0) return Math.min(5000, Math.round(secs * 1000));
+    }
+    return Math.min(4000, GTFA_BASE_RETRY_MS * 2 ** (attempt - 1));
+}
+
+function isRetryableGtfaStatus(status: number): boolean {
+    return status === 408 || status === 429 || (status >= 500 && status <= 599);
+}
+
+async function fetchGtfaPage(
+    rpcUrl: string,
+    sessionPubkey: string,
+    paginationToken?: string,
+): Promise<{ data: VersionedTransactionResponse[]; paginationToken?: string } | null> {
+    const body = JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "getTransactionsForAddress",
+        params: [sessionPubkey, {
+            limit: 100,
+            transactionDetails: "full",
+            maxSupportedTransactionVersion: 1,
+            ...(paginationToken ? {paginationToken} : {}),
+        }],
+    });
+    for (let attempt = 1; attempt <= GTFA_MAX_PAGE_ATTEMPTS; attempt++) {
+        try {
+            const res = await fetch(rpcUrl, {
+                method: "POST",
+                headers: {"Content-Type": "application/json"},
+                body,
+            });
+            if (!res.ok) {
+                if (isRetryableGtfaStatus(res.status) && attempt < GTFA_MAX_PAGE_ATTEMPTS) {
+                    await new Promise((resolve) => setTimeout(resolve, gtfaRetryDelayMs(res, attempt)));
+                    continue;
+                }
+                return null;
+            }
+            const json = await res.json() as {
+                result?: { data?: VersionedTransactionResponse[]; paginationToken?: string };
+                error?: { code?: number; message?: string };
+            };
+            if (json.error) {
+                const code = json.error.code;
+                const retryableRpc = code === -32005 || code === 429 || code === -32016;
+                if (retryableRpc && attempt < GTFA_MAX_PAGE_ATTEMPTS) {
+                    await new Promise((resolve) => setTimeout(resolve, gtfaRetryDelayMs(null, attempt)));
+                    continue;
+                }
+                return null;
+            }
+            return {
+                data: json.result?.data ?? [],
+                paginationToken: json.result?.paginationToken,
+            };
+        } catch {
+            if (attempt < GTFA_MAX_PAGE_ATTEMPTS) {
+                await new Promise((resolve) => setTimeout(resolve, gtfaRetryDelayMs(null, attempt)));
+                continue;
+            }
+            return null;
+        }
+    }
+    return null;
+}
+
+// bulk session read via helius getTransactionsForAddress - returns null if unavailable
 async function readSessionViaGtfa(
     sessionPubkey: string,
     onProgress?: (percent: number) => void,
@@ -155,81 +229,83 @@ async function readSessionViaGtfa(
     if (!rpcUrl.includes("helius-rpc.com") && !rpcUrl.includes("helius.dev")) return null;
     if (onProgress) onProgress(0);
 
-    const allTxs: VersionedTransactionResponse[] = [];
-    let paginationToken: string | undefined;
-
-    try {
-        while (true) {
-            const res = await fetch(rpcUrl, {
-                method: "POST",
-                headers: {"Content-Type": "application/json"},
-                body: JSON.stringify({
-                    jsonrpc: "2.0",
-                    id: 1,
-                    method: "getTransactionsForAddress",
-                    params: [sessionPubkey, {
-                        limit: 100,
-                        transactionDetails: "full",
-                        maxSupportedTransactionVersion: 1,
-                        ...(paginationToken ? {paginationToken} : {}),
-                    }],
-                }),
-            });
-            if (!res.ok) return null;
-            const json = await res.json() as {
-                result?: { data?: VersionedTransactionResponse[]; paginationToken?: string };
-                error?: unknown;
-            };
-            if (json.error) return null;
-            const data = json.result?.data ?? [];
-            if (data.length === 0) break;
-            allTxs.push(...data);
-            paginationToken = json.result?.paginationToken;
-            if (!paginationToken || data.length < 100) break;
-        }
-    } catch {
-        return null;
-    }
-
-    if (allTxs.length === 0) return null;
-
-    // decode post_chunk from raw json response
     const {instructionCoder} = (await import("./reader_context")).readerContext;
     const programId = (await import("../../contract")).DEFAULT_ANCHOR_PROGRAM_ID;
 
     const chunkMap = new Map<number, string>();
-    // Decoding is the only long stretch of pure computation in a read. It runs
-    // in slices and rests between them, taking about 70% of one thread, so a
-    // server or a page reading a large file keeps answering everything else.
+    let validExpectedCount = 0;
+    let totalSeenTxs = 0;
+    let paginationToken: string | undefined;
+    // Decoding runs page-by-page in short slices so large sessions do not buffer
+    // thousands of raw JSON tx objects in memory or starve the event loop.
     let sliceStart = Date.now();
-    for (let i = 0; i < allTxs.length; i++) {
-        if (Date.now() - sliceStart > 10) {
-            await new Promise((resolve) => setTimeout(resolve, 4));
-            sliceStart = Date.now();
+
+    while (true) {
+        const page = await fetchGtfaPage(rpcUrl, sessionPubkey, paginationToken);
+        if (!page) return null;
+        const data = page.data;
+        totalSeenTxs += data.length;
+
+        for (let i = 0; i < data.length; i++) {
+            if (Date.now() - sliceStart > 10) {
+                await new Promise((resolve) => setTimeout(resolve, 4));
+                sliceStart = Date.now();
+            }
+            const tx = data[i] as any;
+            if (tx?.meta?.err) continue;
+            const msg = tx?.transaction?.message;
+            if (!msg) continue;
+            const staticKeys: string[] = (msg.accountKeys ?? msg.staticAccountKeys ?? []).map((k: any) =>
+                typeof k === "string" ? k : (k?.pubkey ?? k?.toBase58?.() ?? ""),
+            );
+            if (writer) {
+                const nSig = msg.header?.numRequiredSignatures ?? 0;
+                if (!new Set(staticKeys.slice(0, nSig)).has(writer)) continue;
+            }
+            const loaded = tx.meta?.loadedAddresses;
+            const keys: string[] = loaded
+                ? [...staticKeys, ...(loaded.writable ?? []), ...(loaded.readonly ?? [])]
+                : staticKeys;
+            for (const ix of msg.instructions ?? msg.compiledInstructions ?? []) {
+                if (keys[ix.programIdIndex] !== programId) continue;
+                try {
+                    const decoded = instructionCoder.decode(decodeBase58(ix.data));
+                    if (decoded?.name === "post_chunk") {
+                        const d = decoded.data as { index: number; chunk: string };
+                        const isNew = !chunkMap.has(d.index);
+                        chunkMap.set(d.index, d.chunk);
+                        if (
+                            isNew &&
+                            expectedTotalChunks !== undefined &&
+                            d.index >= 0 &&
+                            d.index < expectedTotalChunks
+                        ) {
+                            validExpectedCount += 1;
+                        }
+                    }
+                } catch {}
+            }
         }
-        const tx = allTxs[i] as any;
-        if (tx.meta?.err) continue;
-        const msg = tx.transaction?.message;
-        if (!msg) continue;
-        const keys: string[] = msg.accountKeys ?? [];
-        if (writer) {
-            const nSig = msg.header?.numRequiredSignatures ?? 0;
-            if (!new Set(keys.slice(0, nSig)).has(writer)) continue;
+
+        if (onProgress && expectedTotalChunks && expectedTotalChunks > 0) {
+            onProgress(Math.min(99, Math.floor((validExpectedCount / expectedTotalChunks) * 100)));
         }
-        for (const ix of msg.instructions ?? []) {
-            if (keys[ix.programIdIndex] !== programId) continue;
-            try {
-                const decoded = instructionCoder.decode(decodeBase58(ix.data));
-                if (decoded?.name === "post_chunk") {
-                    const d = decoded.data as { index: number; chunk: string };
-                    chunkMap.set(d.index, d.chunk);
-                }
-            } catch {}
+
+        // Stop early once every expected chunk 0..N-1 has been decoded cleanly.
+        if (
+            expectedTotalChunks !== undefined &&
+            validExpectedCount === expectedTotalChunks &&
+            chunkMap.size === expectedTotalChunks
+        ) {
+            break;
         }
-        if (onProgress) onProgress(Math.floor(((i + 1) / allTxs.length) * 100));
+
+        const nextToken = page.paginationToken;
+        if (!nextToken || nextToken === paginationToken) break;
+        paginationToken = nextToken;
     }
 
-    if (chunkMap.size === 0) return null;
+    if (totalSeenTxs === 0 || chunkMap.size === 0) return null;
     const result = joinSessionChunks(chunkMap, expectedTotalChunks);
     if (onProgress) onProgress(100);
     return {result};
