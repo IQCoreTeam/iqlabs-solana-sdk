@@ -17,12 +17,13 @@ export async function readConnection(
     dbRootId: Uint8Array<any> | string,
     partyA: string,
     partyB: string,
+    connection?: Connection,
 ): Promise<{
     status: "pending" | "approved" | "blocked" | "unknown";
     requester: "a" | "b";
     blocker: "a" | "b" | "none";
 }> {
-    const connection = getConnection();
+    const conn = connection ?? getConnection();
     const dbRootSeed = toSeedBytes(dbRootId);
     const programId = readerContext.anchorProgramId;
     const dbRoot = getDbRootPda(dbRootSeed, programId);
@@ -32,7 +33,7 @@ export async function readConnection(
         connectionSeed,
         programId,
     );
-    const info = await connection.getAccountInfo(connectionTable);
+    const info = await conn.getAccountInfo(connectionTable);
     if (!info) {
         throw new Error("connection table not found");
     }
@@ -107,11 +108,12 @@ export async function getTablelistFromRoot(
 export async function readTableRows(
     account: PublicKey | string,
     options: { before?: string; limit?: number; signatures?: string[]; speed?: SessionSpeedOption } = {},
+    connection?: Connection,
 ): Promise<Array<Record<string, unknown>>> {
     const {before, limit, signatures: preloadedSigs, speed} = options;
     const signatures = preloadedSigs
         ? preloadedSigs.map(s => ({signature: s}))
-        : await fetchAccountTransactions(account, {before, limit});
+        : await fetchAccountTransactions(account, {before, limit}, connection);
     const limiter = createRateLimiter(resolveSessionConfig(speed).maxRps);
     const rows: Array<Record<string, unknown>> = [];
 
@@ -121,7 +123,7 @@ export async function readTableRows(
         }
         let result: {data: string | null; metadata: string};//data { SESSIONPDA:NDJKFNDJNKFJAFDDSFADF} metadata{file name filetype etc
         try {
-            result = await readCodeIn(sig.signature, speed);
+            result = await readCodeIn(sig.signature, speed, undefined, connection);
         } catch (err) {
             if (
                 err instanceof Error &&
@@ -154,15 +156,16 @@ export async function readTableRows(
 export async function collectSignatures(
     account: PublicKey | string,
     maxSignatures?: number,
+    connection?: Connection,
 ): Promise<string[]> {
     const pubkey = typeof account === "string" ? new PublicKey(account) : account;
-    const connection = getConnection();
+    const conn = connection ?? getConnection();
     const result: string[] = [];
     let before: string | undefined;
     let hasMore = true;
 
     while (hasMore) {
-        const page = await connection.getSignaturesForAddress(pubkey, {
+        const page = await conn.getSignaturesForAddress(pubkey, {
             limit: 1000,
             before,
         });

@@ -1,4 +1,4 @@
-import {PublicKey, VersionedTransactionResponse} from "@solana/web3.js";
+import {type Connection, PublicKey, VersionedTransactionResponse} from "@solana/web3.js";
 
 import {
     getUserInventoryPda,
@@ -23,12 +23,13 @@ const {accountCoder} = readerContext;
 
 export async function readInventoryMetadata(
     txSignature: string,
+    connection?: Connection,
 ): Promise<{
     onChainPath: string;
     metadata: string;
 }> {
-    const connection = getConnection();
-    const tx = await connection.getTransaction(txSignature, {
+    const conn = connection ?? getConnection();
+    const tx = await conn.getTransaction(txSignature, {
         maxSupportedTransactionVersion: 1,
     });
     if (!tx) {
@@ -42,16 +43,17 @@ export const fetchInventoryTransactions = async (
     publicKey: PublicKey,
     limit: number,
     before?: string,
+    connection?: Connection,
 ) => {
     const inventoryPda = getUserInventoryPda(publicKey);
     const signatures = await fetchAccountTransactions(inventoryPda, {
         limit,
         before,
-    });
+    }, connection);
     const withMetadata = [];
     for (const sig of signatures) {
         try {
-            const inventoryMetadata = await readInventoryMetadata(sig.signature);
+            const inventoryMetadata = await readInventoryMetadata(sig.signature, connection);
             withMetadata.push({ ...sig, ...inventoryMetadata });
         } catch (err) {
             if (err instanceof Error && err.message === "user_inventory_code_in instruction not found") {
@@ -69,8 +71,9 @@ export async function readSession(
     speed?: SessionSpeedOption,
     onProgress?: (percent: number) => void,
     writer?: string,
+    connection?: Connection,
 ): Promise<{ result: string | null }> {
-    return readSessionResult(sessionPubkey, readOption, speed, onProgress, writer);
+    return readSessionResult(sessionPubkey, readOption, speed, onProgress, writer, connection);
 }
 
 export async function readLinkedListFromTail(
@@ -78,9 +81,10 @@ export async function readLinkedListFromTail(
     readOption: { freshness?: "fresh" | "recent" | "archive" },
     onProgress?: (percent: number) => void,
     expectedTotalChunks?: number,
+    connection?: Connection,
 ): Promise<{ result: string }> {
-    const connection = getReaderConnection(readOption.freshness);
-    const tx = await connection.getTransaction(tailTx, {
+    const conn = connection ?? getReaderConnection(readOption.freshness);
+    const tx = await conn.getTransaction(tailTx, {
         maxSupportedTransactionVersion: 1,
     });
     if (!tx) {
@@ -91,6 +95,7 @@ export async function readLinkedListFromTail(
         readOption,
         onProgress,
         expectedTotalChunks,
+        connection,
     );
 }
 
@@ -98,6 +103,7 @@ export async function readUserInventoryCodeInFromTx(
     tx: VersionedTransactionResponse,
     speed?: SessionSpeedOption,
     onProgress?: (percent: number) => void,
+    connection?: Connection,
 ): Promise<{ metadata: string; data: string | null }> {
     const blockTime = tx.blockTime;
     const {onChainPath, metadata, inlineData} = extractCodeInPayload(tx);
@@ -137,6 +143,7 @@ export async function readUserInventoryCodeInFromTx(
             speed,
             onProgress,
             writer,
+            connection,
         );
         return {metadata, data: result};
     }
@@ -145,23 +152,25 @@ export async function readUserInventoryCodeInFromTx(
         readOption,
         onProgress,
         totalChunks,
+        connection,
     );
     return {metadata, data: result};
 }
 
 export async function readUserState(
     userPubkey: string,
+    connection?: Connection,
 ): Promise<{
     owner: string;
     metadata: string | null;
     totalSessionFiles: bigint;
     profileData?: string;
 }> {
-    const connection = getConnection();
+    const conn = connection ?? getConnection();
     const user = new PublicKey(userPubkey);
     const programId = readerContext.anchorProgramId;
     const userState = getUserPda(user, programId);
-    const info = await connection.getAccountInfo(userState);
+    const info = await conn.getAccountInfo(userState);
     if (!info) {
         throw new Error("user_state not found");
     }
@@ -175,7 +184,7 @@ export async function readUserState(
     const totalSessionFiles = BigInt(decoded.total_session_files.toString());
     if (metadata) {
         const {readCodeIn} = await import("./read_code_in");
-        const {data} = await readCodeIn(metadata);
+        const {data} = await readCodeIn(metadata, undefined, undefined, connection);
         const profileData = data ?? undefined;
         return {
             owner: decoded.owner.toBase58(),

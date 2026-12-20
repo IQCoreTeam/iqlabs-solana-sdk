@@ -1,4 +1,4 @@
-import {type VersionedTransactionResponse} from "@solana/web3.js";
+import {type Connection, type VersionedTransactionResponse} from "@solana/web3.js";
 import {getConnection} from "../utils/connection_helper";
 import {CODE_IN_INSTRUCTION_NAMES, decodeReaderInstruction} from "./reader_utils";
 import {SIG_MIN_LEN} from "../constants";
@@ -60,9 +60,10 @@ export const resolveReadMode = (
 
 export async function decideReadMode(
     txSignature: string,
+    connection?: Connection,
 ): Promise<{ freshness?: "fresh" | "recent" | "archive" }> {
-    const connection = getConnection();
-    const tx = await connection.getTransaction(txSignature, {
+    const conn = connection ?? getConnection();
+    const tx = await conn.getTransaction(txSignature, {
         maxSupportedTransactionVersion: 1,
     });
     if (!tx) {
