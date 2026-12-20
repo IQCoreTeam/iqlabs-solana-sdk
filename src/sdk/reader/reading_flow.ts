@@ -9,6 +9,7 @@ import {resolveReadMode} from "./reader_profile";
 import {readLinkedListResult, readSessionResult} from "./reading_methods";
 
 import {readerContext} from "./reader_context";
+import {ReadBudget, type ReadLimits} from "./read_limits";
 
 import {
     decodeUserInventoryCodeIn,
@@ -72,8 +73,9 @@ export async function readSession(
     onProgress?: (percent: number) => void,
     writer?: string,
     connection?: Connection,
+    budget?: ReadBudget,
 ): Promise<{ result: string | null }> {
-    return readSessionResult(sessionPubkey, readOption, speed, onProgress, writer, connection);
+    return readSessionResult(sessionPubkey, readOption, speed, onProgress, writer, connection, budget);
 }
 
 export async function readLinkedListFromTail(
@@ -82,6 +84,7 @@ export async function readLinkedListFromTail(
     onProgress?: (percent: number) => void,
     expectedTotalChunks?: number,
     connection?: Connection,
+    budget?: ReadBudget,
 ): Promise<{ result: string }> {
     const conn = connection ?? getReaderConnection(readOption.freshness);
     const tx = await conn.getTransaction(tailTx, {
@@ -96,6 +99,7 @@ export async function readLinkedListFromTail(
         onProgress,
         expectedTotalChunks,
         connection,
+        budget,
     );
 }
 
@@ -104,7 +108,9 @@ export async function readUserInventoryCodeInFromTx(
     speed?: SessionSpeedOption,
     onProgress?: (percent: number) => void,
     connection?: Connection,
+    limits?: ReadLimits,
 ): Promise<{ metadata: string; data: string | null }> {
+    const budget = new ReadBudget(limits);
     const blockTime = tx.blockTime;
     const {onChainPath, metadata, inlineData} = extractCodeInPayload(tx);
     let totalChunks: number | undefined;
@@ -122,7 +128,9 @@ export async function readUserInventoryCodeInFromTx(
     } catch {
         // ignore malformed metadata
     }
+    if (totalChunks !== undefined) budget.checkChunkCount(totalChunks);
     if (onChainPath.length === 0) {
+        if (inlineData !== null) budget.addChunk(inlineData);
         if (onProgress) {
             onProgress(100);
         }
@@ -137,22 +145,24 @@ export async function readUserInventoryCodeInFromTx(
         const writer = (tx.transaction.message as unknown as {
             staticAccountKeys?: Array<{ toBase58(): string }>;
         }).staticAccountKeys?.[0]?.toBase58();
-        const {result} = await readSession(
+        const {result} = await readSessionResult(
             onChainPath,
             readOption,
             speed,
             onProgress,
             writer,
             connection,
+            budget,
         );
         return {metadata, data: result};
     }
-    const {result} = await readLinkedListFromTail(
+    const {result} = await readLinkedListResult(
         onChainPath,
         readOption,
         onProgress,
         totalChunks,
         connection,
+        budget,
     );
     return {metadata, data: result};
 }
