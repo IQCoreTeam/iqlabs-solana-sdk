@@ -19,6 +19,7 @@
    - [Connection Management](#connection-management)
    - [Table Management](#table-management)
    - [Encryption](#encryption)
+   - [Hybrid Post-Quantum Crypto (Envelope v2)](#hybrid-post-quantum-crypto-envelope-v2)
    - [Environment Settings](#environment-settings)
 
 2.1. [Advanced Functions](#advanced-functions) (list only)
@@ -165,6 +166,8 @@ Users can derive a deterministic X25519 keypair from their wallet signature usin
 - [`dhEncrypt()`](#dhencrypt) / [`dhDecrypt()`](#dhdecrypt): single-recipient encryption
 - [`passwordEncrypt()`](#passwordencrypt) / [`passwordDecrypt()`](#passworddecrypt): password-based encryption
 - [`multiEncrypt()`](#multiencrypt) / [`multiDecrypt()`](#multidecrypt): multi-recipient encryption
+- [`generateHybridKeypair()`](#hybrid-post-quantum-crypto-envelope-v2) / [`hybridEncrypt()`](#hybrid-post-quantum-crypto-envelope-v2) / [`hybridMultiEncrypt()`](#hybrid-post-quantum-crypto-envelope-v2): hybrid post-quantum X25519 + ML-KEM-768 encryption (Envelope v2)
+- [`passwordEncryptV2()`](#passwordencryptv2--passworddecryptv2) / [`passwordDecryptV2()`](#passwordencryptv2--passworddecryptv2): PBKDF2-SHA256 (>= 600k iterations) + AES-256-GCM with AAD
 
 ---
 
@@ -587,6 +590,71 @@ const encrypted = await iqlabs.crypto.multiEncrypt(
 
 // Each recipient decrypts with their own key
 const plaintext = await iqlabs.crypto.multiDecrypt(alicePrivKey, alicePubHex, encrypted);
+```
+
+---
+
+### Hybrid Post-Quantum Crypto (Envelope v2)
+
+For immutable on-chain ciphertexts (private inscriptions, SolChat DMs, and group messages), Envelope v2 combines classical **X25519** with **FIPS 203 ML-KEM-768** (`@noble/post-quantum`) via an X-Wing-style HKDF-SHA256 transcript combiner and **AES-256-GCM** with authenticated associated data (AAD) to mitigate Harvest-Now-Decrypt-Later (HNDL) exposure.
+
+Compact Base64 encoding and 16-hex-char recipient key IDs (`kid`) keep payloads within a single `txv1` chunk (`CHUNK_SIZE_V1 = 3,600` bytes: ~1,696 bytes single-recipient, ~3,510 bytes 2-party DM).
+
+> **Important (Key Generation Rule)**: Never derive ML-KEM-768 keys from `wallet.signMessage`. If a future quantum computer recovers a wallet's classical ECC private key, it could reproduce deterministic wallet signatures and reconstruct the ML-KEM private key. Generate fresh CSPRNG keys with `generateHybridKeypair()` or derive deterministic recovery keys from a high-entropy passphrase with `deriveHybridKeypairFromPassphrase()` (PBKDF2-SHA256 >= 600,000 iterations), and use the wallet only to attest or publish the public key bundle on-chain.
+
+#### Key Functions
+
+| Function | Summary |
+|----------|---------|
+| `generateHybridKeypair()` | Generate a fresh CSPRNG X25519 + ML-KEM-768 `HybridKeypair` (`publicKey` bundle + `keyId`). |
+| `deriveHybridKeypairFromPassphrase(passphrase, saltHex, iterations?)` | Deterministically derive a recovery `HybridKeypair` from a >= 12-char passphrase (PBKDF2-SHA256 >= 600,000 iterations -> HKDF-SHA256). |
+| `computeHybridKeyId(bundle)` | Compute the deterministic 16-hex-char SHA-256 `kid` fingerprint of a `HybridPublicKeyBundle`. |
+| `hybridEncrypt(recipient, plaintext)` / `hybridDecrypt(keypair, envelope)` | Single-recipient hybrid X25519 + ML-KEM-768 encryption and decryption (`v: 2`, `alg: "x25519-mlkem768-aes256gcm"`). |
+| `hybridMultiEncrypt(recipientBundles, plaintext)` / `hybridMultiDecrypt(keypair, envelope)` | Multi-recipient hybrid encryption with deduplicated recipient `kid` entries and AAD-bound recipient lists (`v: 2`, `alg: "x25519-mlkem768-multi-aes256gcm"`). |
+
+**Example:**
+```typescript
+import iqlabs from '@iqlabs-official/solana-sdk';
+
+const enc = new TextEncoder();
+const dec = new TextDecoder();
+
+// 1. Generate CSPRNG hybrid keypairs (never derive ML-KEM keys from wallet.signMessage)
+const alice = await iqlabs.crypto.generateHybridKeypair();
+const bob = await iqlabs.crypto.generateHybridKeypair();
+
+// 2. Single-recipient hybrid encryption (X25519 + ML-KEM-768 + AES-256-GCM)
+const single = await iqlabs.crypto.hybridEncrypt(bob.publicKey, enc.encode('post-quantum secret'));
+const singlePlain = dec.decode(await iqlabs.crypto.hybridDecrypt(bob, single));
+
+// 3. Multi-recipient hybrid encryption (e.g. 2-party DM or group chat)
+const multi = await iqlabs.crypto.hybridMultiEncrypt(
+  [alice.publicKey, bob.publicKey],
+  enc.encode('SolChat v2 PQ DM')
+);
+const dmPlain = dec.decode(await iqlabs.crypto.hybridMultiDecrypt(alice, multi));
+
+// 4. Optional deterministic passphrase recovery keypair (PBKDF2 >= 600k iterations)
+const recovered = await iqlabs.crypto.deriveHybridKeypairFromPassphrase(
+  'correct-horse-quantum-battery-staple',
+  '0123456789abcdef0123456789abcdef'
+);
+```
+
+#### `passwordEncryptV2()` / `passwordDecryptV2()`
+
+Versioned password-based encryption using PBKDF2-HMAC-SHA256 (default and floor: `600,000` iterations, `PBKDF2_ITERATIONS_V2`) and AES-256-GCM with metadata bound via AAD. `passwordDecryptV2()` transparently reads both v2 envelopes and legacy v1 (`250,000` iterations) `PasswordEncryptResult` payloads.
+
+```typescript
+import iqlabs from '@iqlabs-official/solana-sdk';
+
+const enc = new TextEncoder();
+const envelopeV2 = await iqlabs.crypto.passwordEncryptV2('strong-pq-passphrase', enc.encode('secret'));
+const plainV2 = await iqlabs.crypto.passwordDecryptV2('strong-pq-passphrase', envelopeV2);
+
+// Legacy v1 envelopes remain readable via passwordDecryptV2()
+const envelopeV1 = await iqlabs.crypto.passwordEncrypt('legacy-pass', enc.encode('legacy'));
+const plainV1 = await iqlabs.crypto.passwordDecryptV2('legacy-pass', envelopeV1);
 ```
 
 ---

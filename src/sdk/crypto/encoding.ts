@@ -23,3 +23,37 @@ export function validatePubKey(hex: string, label: string): Uint8Array {
     }
     return bytes;
 }
+
+/** Convert Uint8Array to standard Base64 string (browser + Node safe). */
+export function bytesToBase64(buf: Uint8Array): string {
+    if (typeof Buffer !== "undefined") {
+        return Buffer.from(buf.buffer, buf.byteOffset, buf.byteLength).toString("base64");
+    }
+    let binary = "";
+    for (let i = 0; i < buf.length; i++) binary += String.fromCharCode(buf[i]);
+    return btoa(binary);
+}
+
+/** Convert Base64 string to Uint8Array (strict validation, browser + Node safe). */
+export function base64ToBytes(b64: string, label = "base64"): Uint8Array {
+    if (typeof b64 !== "string" || b64.length === 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(b64) || b64.length % 4 !== 0) {
+        throw new Error(`${label}: invalid base64 string`);
+    }
+    if (typeof Buffer !== "undefined") {
+        return new Uint8Array(Buffer.from(b64, "base64"));
+    }
+    const binary = atob(b64);
+    const out = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) out[i] = binary.charCodeAt(i);
+    return out;
+}
+
+export function validateFixedBytes(bytes: Uint8Array, expectedLen: number, label: string, rejectZero = false): Uint8Array {
+    if (bytes.length !== expectedLen) {
+        throw new Error(`${label}: expected ${expectedLen} bytes, got ${bytes.length}`);
+    }
+    if (rejectZero && bytes.every((b) => b === 0)) {
+        throw new Error(`${label}: zero bytes are not valid`);
+    }
+    return bytes;
+}
