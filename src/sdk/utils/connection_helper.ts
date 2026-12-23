@@ -4,6 +4,7 @@ import {Connection, type Commitment} from "@solana/web3.js";
 // failover pool: calls start on the first and rotate on rate limits/outages.
 let runtimeRpcUrls: string[] = [];
 let rpcCursor = 0;
+let runtimeSenderUrl: string | undefined;
 
 export function setRpcUrl(url: string | string[]) {
     const urls = (Array.isArray(url) ? url : [url])
@@ -14,6 +15,18 @@ export function setRpcUrl(url: string | string[]) {
     }
     runtimeRpcUrls = urls;
     rpcCursor = 0;
+}
+
+export function setSenderUrl(url: string | null | undefined) {
+    if (url == null || url.trim().length === 0) {
+        runtimeSenderUrl = undefined;
+        return;
+    }
+    const parsed = parseHttpUrl(url);
+    if (!parsed) {
+        throw new Error("setSenderUrl requires a valid http(s) url");
+    }
+    runtimeSenderUrl = parsed;
 }
 
 /**
@@ -72,7 +85,7 @@ function parseHttpUrl(value: string | undefined): string | undefined {
 }
 
 export function getSenderUrl(): string | undefined {
-    return parseHttpUrl(env("IQLABS_SENDER_URL")) ?? parseHttpUrl(getNextPublicEnvVars().senderUrl);
+    return runtimeSenderUrl ?? parseHttpUrl(env("IQLABS_SENDER_URL")) ?? parseHttpUrl(getNextPublicEnvVars().senderUrl);
 }
 
 export function detectConnectionSettings(): {

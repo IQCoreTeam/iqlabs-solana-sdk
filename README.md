@@ -630,6 +630,8 @@ IQLABS_SENDER_URL=https://your-sender.example/tpu/rpc
 NEXT_PUBLIC_IQLABS_SENDER_URL=https://your-sender.example/tpu/rpc
 ```
 
+For browser/ESM apps, configure it at runtime with `iqlabs.setSenderUrl("https://your-sender.example/tpu/rpc")` (pass `null` to clear).
+
 ---
 
 ### Helius Optimization

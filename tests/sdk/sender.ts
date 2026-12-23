@@ -3,8 +3,9 @@ import test from "node:test";
 import {type Connection, Keypair, PublicKey, type SendOptions, SystemProgram, TransactionInstruction} from "@solana/web3.js";
 import type {Idl} from "@coral-xyz/anchor";
 
+import iqlabs, {getSenderUrl as rootGetSenderUrl, setSenderUrl as rootSetSenderUrl} from "../../src/index";
 import {createInstructionBuilder, PROGRAM_ID} from "../../src/contract";
-import {detectConnectionSettings, getSenderUrl} from "../../src/sdk/utils/connection_helper";
+import {detectConnectionSettings, getSenderUrl, setSenderUrl} from "../../src/sdk/utils/connection_helper";
 import {sendRawTransactionWithSender} from "../../src/sdk/utils/sender";
 import {uploadSession} from "../../src/sdk/writer/uploading_methods";
 import {sendTxV1} from "../../src/sdk/writer/v1_tx";
@@ -18,9 +19,11 @@ async function withCleanEnv(fn: () => Promise<void>) {
     const originalFetch = globalThis.fetch;
     const saved = new Map(ENV_KEYS.map((k) => [k, process.env[k]]));
     for (const k of ENV_KEYS) delete process.env[k];
+    setSenderUrl(null);
     try {
         await fn();
     } finally {
+        setSenderUrl(null);
         globalThis.fetch = originalFetch;
         for (const k of ENV_KEYS) {
             const v = saved.get(k);
@@ -123,6 +126,54 @@ test("getSenderUrl resolves IQLABS_SENDER_URL, NEXT_PUBLIC fallback, and rejects
         assert.equal(getSenderUrl(), undefined);
 
         process.env.IQLABS_SENDER_URL = "not-a-url";
+        assert.equal(getSenderUrl(), undefined);
+    });
+});
+
+test("setSenderUrl overrides env, validates http(s), clears on null/blank, and is exported from root index", async () => {
+    assert.equal(rootSetSenderUrl, setSenderUrl);
+    assert.equal(rootGetSenderUrl, getSenderUrl);
+    assert.equal(iqlabs.setSenderUrl, setSenderUrl);
+    assert.equal(iqlabs.getSenderUrl, getSenderUrl);
+    assert.equal(iqlabs.utils.setSenderUrl, setSenderUrl);
+    assert.equal(iqlabs.utils.getSenderUrl, getSenderUrl);
+
+    await withCleanEnv(async () => {
+        process.env.IQLABS_SENDER_URL = "https://env-sender.example/rpc";
+        assert.equal(getSenderUrl(), "https://env-sender.example/rpc");
+
+        setSenderUrl(`  ${SENDER_URL}  `);
+        assert.equal(getSenderUrl(), SENDER_URL);
+        assert.equal(detectConnectionSettings().senderUrl, SENDER_URL);
+
+        assert.throws(() => setSenderUrl("ws://invalid.example"), /setSenderUrl requires a valid http\(s\) url/);
+        assert.throws(() => setSenderUrl("not-a-url"), /setSenderUrl requires a valid http\(s\) url/);
+        assert.throws(() => setSenderUrl("javascript:alert(1)"), /setSenderUrl requires a valid http\(s\) url/);
+        assert.equal(getSenderUrl(), SENDER_URL);
+
+        const urls: string[] = [];
+        globalThis.fetch = (async (url: any) => {
+            urls.push(String(url));
+            return new Response(JSON.stringify({jsonrpc: "2.0", id: 1, result: "runtime-sender-sig"}));
+        }) as typeof fetch;
+        const {connection, rpcCalls} = makeMockConnection();
+        assert.equal(await sendRawTransactionWithSender(connection, Buffer.from([1, 2, 3])), "runtime-sender-sig");
+        assert.deepEqual(urls, [SENDER_URL]);
+        assert.equal(rpcCalls.length, 0);
+
+        setSenderUrl(null);
+        assert.equal(getSenderUrl(), "https://env-sender.example/rpc");
+
+        delete process.env.IQLABS_SENDER_URL;
+        assert.equal(getSenderUrl(), undefined);
+
+        setSenderUrl("http://localhost:8899/rpc");
+        assert.equal(getSenderUrl(), "http://localhost:8899/rpc");
+        setSenderUrl("   ");
+        assert.equal(getSenderUrl(), undefined);
+
+        setSenderUrl("http://localhost:8899/rpc");
+        setSenderUrl(undefined);
         assert.equal(getSenderUrl(), undefined);
     });
 });

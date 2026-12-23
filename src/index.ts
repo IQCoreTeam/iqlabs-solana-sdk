@@ -5,10 +5,9 @@ import * as crypto from "./sdk/crypto";
 import * as wallet from "./sdk/utils/wallet";
 import * as constants from "./sdk/constants";
 import * as utils from "./sdk/utils";
-import {setRpcUrl} from "./sdk/utils/connection_helper";
-import {getRpcUrl} from "./sdk/utils/connection_helper";
+import {setRpcUrl, getRpcUrl, setSenderUrl, getSenderUrl} from "./sdk/utils/connection_helper";
 
-export {contract, reader, writer, crypto, constants, wallet, utils, setRpcUrl, getRpcUrl};
+export {contract, reader, writer, crypto, constants, wallet, utils, setRpcUrl, getRpcUrl, setSenderUrl, getSenderUrl};
 
 const iqlabs = {
     contract,
@@ -20,6 +19,8 @@ const iqlabs = {
     constants,
     setRpcUrl,
     getRpcUrl,
+    setSenderUrl,
+    getSenderUrl,
 };
 
 export {iqlabs};
