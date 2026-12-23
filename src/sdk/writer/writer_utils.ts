@@ -3,6 +3,7 @@ import {Connection, Transaction, TransactionInstruction, type PublicKey} from "@
 import {reallocAccountInstruction, userInitializeInstruction, type InstructionBuilder} from "../../contract";
 import {CODE_ACCOUNT_SPACE, USER_INVENTORY_SPACE} from "../constants";
 import {rotateRpcConnection} from "../utils/connection_helper";
+import {sendRawTransactionWithSender} from "../utils/sender";
 import {resolveTxProfile, shouldSendV1} from "../utils/tx_profile";
 import {toWalletSigner, type SignerInput} from "../utils/wallet";
 import {confirmLanded, sendTxV1} from "./v1_tx";
@@ -209,7 +210,7 @@ export async function sendTx(
         }
         throw e;
     }
-    const signature = await connection.sendRawTransaction(raw);
+    const signature = await sendRawTransactionWithSender(connection, raw);
 
     if (!skipConfirmation) {
         await confirmLanded(connection, signature, blockhash, lastValidBlockHeight);

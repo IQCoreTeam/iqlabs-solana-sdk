@@ -6,6 +6,7 @@ import {
     TransactionInstruction,
     type Signer,
 } from "@solana/web3.js";
+import {sendRawTransactionWithSender} from "../utils/sender";
 
 // v1 transactions execute with a zero compute budget unless the limits are set
 // explicitly, so every v1 tx carries these via the config mask (SIMD-0385).
@@ -104,7 +105,7 @@ export async function sendTxV1(
 ) {
     const {blockhash, lastValidBlockHeight} = await connection.getLatestBlockhash();
     const {raw} = buildV1Transaction(signer, instructions, blockhash);
-    const signature = await connection.sendRawTransaction(raw);
+    const signature = await sendRawTransactionWithSender(connection, raw);
 
     if (!skipConfirmation) {
         await confirmLanded(connection, signature, blockhash, lastValidBlockHeight);
