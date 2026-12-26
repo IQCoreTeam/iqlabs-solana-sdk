@@ -17,6 +17,7 @@ import {
 } from "../../contract";
 import {runWithConcurrency} from "../utils/concurrency";
 import {rotateRpcConnection} from "../utils/connection_helper";
+import {sendRawTransactionWithSender} from "../utils/sender";
 import {createRateLimiter} from "../utils/rate_limiter";
 import {resolveSessionConfig, type SessionSpeedConfig, type SessionSpeedOption} from "../utils/session_speed";
 import {shouldSendV1} from "../utils/tx_profile";
@@ -288,7 +289,7 @@ async function uploadSessionBatch(
             if (Date.now() > sendUntil) {
                 return;
             }
-            const send = () => activeConnection.sendRawTransaction(item.raw, {skipPreflight: true});
+            const send = () => sendRawTransactionWithSender(activeConnection, item.raw, {skipPreflight: true});
             try {
                 await (limiter ? limiter.paced(send) : send());
                 item.sent = true;

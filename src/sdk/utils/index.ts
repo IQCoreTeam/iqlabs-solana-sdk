@@ -20,3 +20,5 @@ export {
     type SessionSpeedConfig,
     type SessionSpeedOption,
 } from "./session_speed";
+export {setSenderUrl, getSenderUrl} from "./connection_helper";
+export {sendRawTransactionWithSender} from "./sender";

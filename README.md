@@ -620,6 +620,18 @@ const url = iqlabs.getRpcUrl();
 console.log(url); // https://api.mainnet-beta.solana.com
 ```
 
+#### Transaction Sender URL (Optional)
+
+Set `IQLABS_SENDER_URL` (or `NEXT_PUBLIC_IQLABS_SENDER_URL` in Next.js) to send signed transactions through an RPC-compatible `sendTransaction` endpoint. If unset or if the sender fails, sends automatically fall back to the normal RPC connection.
+
+```bash
+IQLABS_SENDER_URL=https://your-sender.example/tpu/rpc
+# Next.js client builds:
+NEXT_PUBLIC_IQLABS_SENDER_URL=https://your-sender.example/tpu/rpc
+```
+
+For browser/ESM apps, configure it at runtime with `iqlabs.setSenderUrl("https://your-sender.example/tpu/rpc")` (pass `null` to clear).
+
 ---
 
 ### Helius Optimization
