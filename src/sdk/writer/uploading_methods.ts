@@ -16,7 +16,7 @@ import {
     type InstructionBuilder,
 } from "../../contract";
 import {runWithConcurrency} from "../utils/concurrency";
-import {getSenderUrl, rotateRpcConnection} from "../utils/connection_helper";
+import {rotateRpcConnection} from "../utils/connection_helper";
 import {sendRawTransactionWithSender} from "../utils/sender";
 import {createRateLimiter} from "../utils/rate_limiter";
 import {resolveSessionConfig, type SessionSpeedConfig, type SessionSpeedOption} from "../utils/session_speed";
@@ -25,11 +25,7 @@ import type {SignerInput} from "../utils/wallet";
 import {buildV1Transaction} from "./v1_tx";
 import {sendTx, sendTxWithRetries} from "./writer_utils";
 
-// A sender takes sends off the RPC's rate limit, so an upload with no speed
-// given runs at medium. Its 5 parallel sends stay under the relay's 16 open
-// requests; past that the relay answers 503 and the send falls back to the RPC.
-const resolveUploadConfig = (options?: { speed?: SessionSpeedOption }) =>
-    resolveSessionConfig(options?.speed ?? (getSenderUrl() ? "medium" : undefined));
+const resolveUploadConfig = (options?: { speed?: SessionSpeedOption }) => resolveSessionConfig(options?.speed);
 //------------------------------------------------------------------------------------------------------------
 export async function uploadLinkedList(
     connection: Connection,
